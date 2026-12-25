@@ -41,6 +41,11 @@
 		/* Skip type checking all .d.ts files. */
 		"skipLibCheck": true
 	},
-	"exclude": ["test"],
+	/*
+	 * Node-only code (src/cli.ts, src/fleet/node/) is type-checked by
+	 * tsconfig.node.json with Node's types; keeping it out of here guarantees
+	 * the Worker and browser bundle never pick up a Node API.
+	 */
+	"exclude": ["test", "web", "src/cli.ts", "src/fleet/node"],
 	"include": ["worker-configuration.d.ts", "src/**/*.ts"]
 }

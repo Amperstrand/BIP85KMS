@@ -1,102 +1,493 @@
 #!/usr/bin/env node
 /**
- * BIP85KMS CLI
+ * bip85kms — command-line interface (Node only).
  *
- * Derives Age keys locally from a mnemonic, without any network calls. Reuses the
- * same derivation logic as the Worker API and browser demo (src/core.ts).
+ *   bip85kms fleet index  --purpose <purpose> --id <id> [--json]
+ *   bip85kms fleet check  --ids <file|-> [--wifi-net <name>]... [--json]
+ *   bip85kms fleet derive --seed-file <path> --request <file|->
+ *                          [--allow-insecure-seed-file]
+ *   bip85kms fleet serve  [--seed-file <path>] [--allow-insecure-seed-file]
  *
- * Usage:
- *   MNEMONIC_SECRET="bacon bacon ... bacon" \
- *   npm run cli -- --filename example.txt --keyVersion 1 --appId myApp [--getPrivateKey] [--verbose]
- *
- *   # Semantic path mode:
- *   MNEMONIC_SECRET="..." npm run cli -- --semanticPath '[{"@type":"Organization","name":"Acme"}]'
+ * Exit codes: 0 success · 1 refused or failed · 2 usage error.
+ * Nothing here talks to the network, and nothing prompts.
  */
 
+import { closeSync, openSync, readSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import type { Readable } from "node:stream";
+import { HDKey } from "@scure/bip32";
 import {
-  deriveFromMnemonic,
-  deriveFromSemanticPath,
-  deriveMasterNodeFromMnemonic,
-  type DerivationResult,
-  type SemanticDerivationResult,
-  type SemanticSegment,
-} from "./core";
+	checkFleetIds,
+	defaultCheckPurposes,
+	FLEET_FIXED_PURPOSES,
+	FLEET_MAX_REQUEST_BYTES,
+	FLEET_SCHEME,
+	FLEET_SEED_WORDS,
+	FleetError,
+	fleetIndex,
+	isPublishedTestMnemonic,
+	parseFleetRequest,
+	serializeFleetResponse,
+	validateFleetIdRecord,
+	validateCheckPurposes,
+} from "./fleet";
+import { deriveFleet } from "./fleet/derive";
+import { fleetMasterFromMnemonicText } from "./fleet/mnemonic";
+import { purposeDefinition } from "./fleet/purposes";
+import { isFleetId, isFleetPurpose } from "./fleet/scheme";
+import { MAX_SEED_FILE_BYTES, readSeedFile } from "./fleet/node/seed-file";
+import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, readAllInput, serve, ServeError } from "./fleet/node/serve";
 
-declare const process: {
-  argv: string[];
-  env: { [key: string]: string | undefined };
-  exit(code?: number): never;
+export const EXIT_OK = 0;
+export const EXIT_FAILED = 1;
+export const EXIT_USAGE = 2;
+
+export const PURPOSE_TABLE = [
+	["root_pw", "BIP-85 PWD BASE64", "m/83696968'/707764'/20'/{idx}'", "20-char password (120 bit)"],
+	["wifi:<net>", "BIP-85 HEX", "m/83696968'/128169'/32'/{idx}'", "64 hex chars (WPA PSK)"],
+	["provision_key", "BIP-85 HEX", "m/83696968'/128169'/32'/{idx}'", "64 hex chars"],
+	["wg", "BIP-85 HEX -> X25519", "m/83696968'/128169'/32'/{idx}'", "base64 private key (clamped) · public: base64"],
+	["wg_psk", "BIP-85 HEX", "m/83696968'/128169'/32'/{idx}'", "base64 preshared key (raw 32 bytes)"],
+	["ssh_hostkey", "BIP-85 HEX -> Ed25519", "m/83696968'/128169'/32'/{idx}'", "OpenSSH private key file · public: ssh-ed25519 line"],
+	["age", "BIP-85 HEX -> X25519", "m/83696968'/128169'/32'/{idx}'", "AGE-SECRET-KEY-1… · public: age1…"],
+	["nostr", "NIP-06", "m/44'/1237'/{idx}'/0/0", "nsec · public: npub"],
+] as const;
+
+const STANDARD_AND_CONVENTION = `
+STANDARDS (what the key material follows)
+  BIP-39 mnemonic -> BIP-32 master key
+  Entropy ONLY via BIP-85: m/83696968'/{app}'/..., every segment hardened,
+  REGISTERED application numbers only (anything else is refused)
+  Nostr keys via NIP-06: m/44'/1237'/{account}'/0/0 from the same master key
+  X25519 keys (WireGuard, age) and Ed25519 keys (SSH) from BIP-85 HEX entropy,
+  each with its documented byte mapping and clamping rule
+
+THIS PROJECT'S CONVENTION (not a standard)
+  which BIP-85 application a purpose uses, how an identifier becomes an
+  index, and how entropy becomes a key of a given type
+
+NO DATABASE OF KEYS
+  purpose + identifier -> index -> path -> key.  Nothing derived is ever
+  stored; any key is recomputed from the mnemonic plus purpose and id.`;
+
+export const HELP = `bip85kms — stateless deterministic key derivation
+
+Usage:
+  bip85kms fleet index  --purpose <purpose> --id <id> [--json]
+  bip85kms fleet check  --ids <file|-> [--wifi-net <name>]... [--json]
+  bip85kms fleet derive --seed-file <path> --request <file|->
+                         [--allow-insecure-seed-file]
+  bip85kms fleet serve  [--seed-file <path>] [--allow-insecure-seed-file]
+  bip85kms help [fleet <command>]
+
+Scheme ${FLEET_SCHEME}
+  identifier  mac:<12 lowercase hex>  (optionally with the collision suffix #<n>)
+  index rule  idx = BE32(SHA-256("conwrt-bip85/index/v1" || purpose || 0x00 || id))[0..4] & 0x7FFFFFFF
+              unkeyed: needs NO seed, so anyone can compute it
+${STANDARD_AND_CONVENTION}
+
+Purposes (idx = the index of the purpose and identifier)
+${PURPOSE_TABLE.map(([name, standard, path, output]) => `  ${name.padEnd(14)} ${standard.padEnd(22)} ${path.padEnd(34)} ${output}`).join("\n")}
+
+Exit codes: 0 success, 1 refused or failed, 2 usage error.`;
+
+const HELP_INDEX = `bip85kms fleet index — compute the index of a purpose and an identifier
+
+Usage:
+  bip85kms fleet index --purpose <purpose> --id <id> [--json]
+
+Prints the index (decimal). --json also prints the standard, application
+number and path. Needs NO seed and contacts nothing: the index rule is unkeyed,
+so a consumer can plan and record indices without ever asking the KMS.
+${STANDARD_AND_CONVENTION}`;
+
+const HELP_CHECK = `bip85kms fleet check — collision test over IDENTIFIERS ONLY
+
+Usage:
+  bip85kms fleet check --ids <file|-> [--wifi-net <name>]... [--json]
+
+  --ids FILE|-        JSON Lines, one identifier per line, in registry order:
+                        {"id": "mac:001122334455", "idx_bump": 1}
+                      idx_bump is optional (0 or absent = no collision suffix).
+                      Other keys in a line are ignored. "-" reads stdin.
+  --wifi-net NAME     a Wi-Fi network name to check as wifi:<net>
+                      (repeatable, or comma-separated)
+  --json              machine-readable summary on stdout
+
+Fails closed (exit 1, naming both identifiers and the purpose) when any two
+entries would derive the same PATH, i.e. the same secret: the same purpose for
+two identifiers, or two purposes that share a path shape (the HEX family:
+wifi, provision_key, wg, wg_psk, ssh_hostkey, age). For each collision it
+prints the first free suffix for the NEWER identifier (record it as idx_bump).
+
+This is a consumer-side safety net, NOT part of derivation: derivation is
+stateless and never consults a registry. It reads identifiers only — no seed,
+no secrets — and the collision arithmetic for the 31-bit index space is:
+
+    P(any collision) ~ n(n-1) / 2^32      n=100: 2.3e-6   n=1000: 2.3e-4
+${STANDARD_AND_CONVENTION}`;
+
+const HELP_DERIVE = `bip85kms fleet derive — derive values for one request (offline)
+
+Usage:
+  bip85kms fleet derive --seed-file <path> --request <file|->
+                         [--allow-insecure-seed-file]
+
+  --seed-file PATH    the ${FLEET_SEED_WORDS}-word BIP-39 mnemonic: a regular file
+                      owned by the current uid, mode 0400, at most ${MAX_SEED_FILE_BYTES} bytes
+  --request FILE|-    one JSON request (${FLEET_MAX_REQUEST_BYTES} bytes at most) from a file or stdin:
+                        {"scheme":"${FLEET_SCHEME}","id":"mac:001122334455",
+                         "purposes":["root_pw","wifi:fleet"],"public_only":false}
+  --allow-insecure-seed-file
+                      tests only: relaxes the seed file checks, with a warning
+
+The request schema is STRICT: exactly scheme, id, purposes, public_only.
+Unknown or missing keys, a foreign scheme, a bad purpose or identifier, and
+oversized input are all refused, and error messages never echo the request.
+With public_only=true the response carries only the public halves (no value).
+The seed is never read from an environment variable.
+${STANDARD_AND_CONVENTION}`;
+
+const HELP_SERVE = `bip85kms fleet serve — forced-command mode (one request per process)
+
+Usage:
+  bip85kms fleet serve [--seed-file <path>] [--allow-insecure-seed-file]
+
+  --seed-file PATH    default ${DEFAULT_SEED_FILE}
+
+Reads exactly ONE request (at most ${FLEET_MAX_REQUEST_BYTES} bytes) from stdin,
+writes ONE audit line to stderr (UTC time, caller key fingerprint from
+SSH_KEY_FINGERPRINT if provided, id, purposes, public_only — never a value),
+writes the response JSON to stdout, exits non-zero with a one-line message on
+stderr otherwise. No prompts, no network, no state.
+
+authorized_keys line (sshd is the authenticator and the revocation point):
+
+  restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+
+Threat model: whoever holds that client key can pull ANY identifier's secrets.
+${STANDARD_AND_CONVENTION}`;
+
+const HELP_BY_COMMAND: Record<string, string> = {
+	index: HELP_INDEX,
+	check: HELP_CHECK,
+	derive: HELP_DERIVE,
+	serve: HELP_SERVE,
 };
 
-function parseArgs(argv: string[]): Record<string, string | boolean> {
-  const result: Record<string, string | boolean> = {};
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i].startsWith("--")) {
-      const key = argv[i].substring(2);
-      if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
-        result[key] = argv[i + 1];
-        i++;
-      } else {
-        result[key] = true;
-      }
-    }
-  }
-  return result;
+// --- I/O -------------------------------------------------------------------
+
+export interface CliIo {
+	readonly stdin: Readable | null;
+	readonly stdinIsTTY: boolean;
+	readonly stdout: { write(chunk: string): unknown };
+	readonly stderr: { write(chunk: string): unknown };
+	readonly env: Readonly<Record<string, string | undefined>>;
+	readonly now?: () => Date;
 }
 
-function flagBool(value: string | boolean | undefined): boolean {
-  return value === true || value === "true";
+class UsageError extends Error {}
+
+/** A registry export is small; refuse anything absurd before parsing it. */
+const MAX_IDS_BYTES = 16 * 1024 * 1024;
+
+/** Reads at most `maxBytes` + 1 bytes of a file: enough to detect overflow. */
+export function readBoundedFile(path: string, maxBytes: number): Uint8Array {
+	let fd: number;
+	try {
+		fd = openSync(path, "r");
+	} catch (error) {
+		throw new Error(`cannot read ${JSON.stringify(path)} (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+	}
+	try {
+		const buffer = Buffer.alloc(maxBytes + 1);
+		let total = 0;
+		for (;;) {
+			const n = readSync(fd, buffer, total, buffer.length - total, null);
+			if (n === 0) break;
+			total += n;
+			if (total > maxBytes) throw new Error(`${JSON.stringify(path)} is larger than ${maxBytes} bytes`);
+		}
+		return new Uint8Array(buffer.subarray(0, total));
+	} finally {
+		closeSync(fd);
+	}
 }
 
-function printResult(result: DerivationResult | SemanticDerivationResult, getPrivateKey: boolean): void {
-  if (getPrivateKey) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
-  }
-  const { age_private_key, raw_entropy, ...publicFields } = result as unknown as Record<string, unknown>;
-  console.log(JSON.stringify(publicFields, null, 2));
+async function readBoundedStdin(io: CliIo, maxBytes: number): Promise<Uint8Array> {
+	if (!io.stdin || io.stdinIsTTY) {
+		throw new UsageError("stdin is a terminal or closed; pipe the input or pass a file path");
+	}
+	return readAllInput(io.stdin, { maxBytes, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS });
 }
 
-function main(): void {
-  const args = parseArgs(process.argv.slice(2));
-  const getPrivateKey = flagBool(args.getPrivateKey);
-  const verbose = flagBool(args.verbose);
-
-  const mnemonic = process.env.MNEMONIC_SECRET;
-  if (!mnemonic) {
-    console.error("Error: MNEMONIC_SECRET environment variable is not set.");
-    process.exit(1);
-  }
-
-  try {
-    if (typeof args.semanticPath === "string") {
-      const semanticPath = JSON.parse(args.semanticPath) as SemanticSegment[];
-      if (verbose) console.error(`[cli] Deriving from semantic path: ${args.semanticPath}`);
-      const masterNode = deriveMasterNodeFromMnemonic(mnemonic);
-      const result = deriveFromSemanticPath(masterNode, semanticPath);
-      printResult(result, getPrivateKey);
-      return;
-    }
-
-    const { filename, keyVersion, appId } = args;
-    if (!filename || !keyVersion || !appId) {
-      console.error("Error: Missing required argument(s).");
-      console.error(
-        "Usage: cli --filename <filename> --keyVersion <number> --appId <appId> [--getPrivateKey] [--verbose]",
-      );
-      console.error('   or: cli --semanticPath \'[{"@type":"Organization","name":"Acme"}]\'');
-      process.exit(1);
-    }
-    if (verbose) {
-      console.error(`[cli] Deriving keyVersion=${keyVersion} appId=${appId} filename=${filename}`);
-    }
-    const result = deriveFromMnemonic(mnemonic, Number(keyVersion), String(appId), String(filename));
-    printResult(result, getPrivateKey);
-  } catch (err) {
-    console.error("Error during key derivation:", (err as Error).message);
-    process.exit(1);
-  }
+function oneLine(message: string): string {
+	return message.replace(/[\r\n\t]+/g, " ").trim();
 }
 
-main();
+// --- argument parsing --------------------------------------------------------
 
+type FlagSpec = { kind: "value" | "boolean"; repeatable?: boolean };
+
+function parseFlags(
+	args: readonly string[],
+	spec: Readonly<Record<string, FlagSpec>>,
+): { values: Map<string, string[] | true>; help: boolean } {
+	const values = new Map<string, string[] | true>();
+	let help = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--help" || arg === "-h") {
+			help = true;
+			continue;
+		}
+		const eq = arg.indexOf("=");
+		const name = arg.startsWith("--") ? arg.slice(2, eq === -1 ? undefined : eq) : "";
+		const flag = name ? spec[name] : undefined;
+		if (!arg.startsWith("--") || !flag) throw new UsageError(`unknown argument ${JSON.stringify(arg)}`);
+		if (flag.kind === "boolean") {
+			if (eq !== -1) throw new UsageError(`--${name} takes no value`);
+			if (values.has(name)) throw new UsageError(`--${name} given twice`);
+			values.set(name, true);
+			continue;
+		}
+		const value = eq !== -1 ? arg.slice(eq + 1) : args[++i];
+		if (value === undefined || (eq === -1 && value.startsWith("--"))) {
+			throw new UsageError(`--${name} needs a value`);
+		}
+		const existing = values.get(name);
+		if (existing !== undefined && !flag.repeatable) throw new UsageError(`--${name} given twice`);
+		values.set(name, [...(Array.isArray(existing) ? existing : []), value]);
+	}
+	return { values, help };
+}
+
+function one(values: Map<string, string[] | true>, name: string): string | undefined {
+	const value = values.get(name);
+	return Array.isArray(value) ? value[0] : undefined;
+}
+
+function many(values: Map<string, string[] | true>, name: string): string[] {
+	const value = values.get(name);
+	return Array.isArray(value) ? value.flatMap((entry) => entry.split(",")).map((entry) => entry.trim()).filter(Boolean) : [];
+}
+
+// --- commands ----------------------------------------------------------------
+
+function cmdFleetIndex(args: readonly string[], io: CliIo): number {
+	const { values, help } = parseFlags(args, { purpose: { kind: "value" }, id: { kind: "value" }, json: { kind: "boolean" } });
+	if (help) {
+		io.stdout.write(`${HELP_INDEX}\n`);
+		return EXIT_OK;
+	}
+	const purpose = one(values, "purpose");
+	const id = one(values, "id");
+	if (purpose === undefined) throw new UsageError("--purpose is required");
+	if (id === undefined) throw new UsageError("--id is required");
+	if (!isFleetPurpose(purpose)) {
+		io.stderr.write(
+			`bip85kms: error: --purpose is not a recognised purpose (${FLEET_FIXED_PURPOSES.join(", ")}, or wifi:<net> with <net> = [a-z0-9_-]{1,16})\n`,
+		);
+		return EXIT_USAGE;
+	}
+	if (!isFleetId(id)) {
+		io.stderr.write(
+			`bip85kms: error: --id must be "mac:<12 lowercase hex digits>", optionally followed by "#<n>" (n >= 1); serial and uuid identifiers are reserved and not accepted by this scheme\n`,
+		);
+		return EXIT_USAGE;
+	}
+	const index = fleetIndex(purpose, id);
+	const definition = purposeDefinition(purpose);
+	if (values.has("json")) {
+		io.stdout.write(
+			`${JSON.stringify({
+				scheme: FLEET_SCHEME,
+				purpose,
+				id,
+				index,
+				standard: definition.standard,
+				app: definition.app,
+				path: definition.path(index),
+			})}\n`,
+		);
+	} else {
+		io.stdout.write(`${index}\n`);
+	}
+	return EXIT_OK;
+}
+
+function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
+	const { values, help } = parseFlags(args, { ids: { kind: "value" }, "wifi-net": { kind: "value", repeatable: true }, json: { kind: "boolean" } });
+	if (help) {
+		io.stdout.write(`${HELP_CHECK}\n`);
+		return Promise.resolve(EXIT_OK);
+	}
+	const ids = one(values, "ids");
+	if (ids === undefined) throw new UsageError("--ids is required (a JSON Lines file, or - for stdin)");
+
+	const run = (text: string): number => {
+		const entries = [];
+		const lines = text.split("\n");
+		for (let i = 0; i < lines.length; i++) {
+			if (lines[i].trim() === "") continue;
+			let record: unknown;
+			try {
+				record = JSON.parse(lines[i]);
+			} catch {
+				throw new Error(`ids line ${i + 1}: not valid JSON`);
+			}
+			entries.push(validateFleetIdRecord(record, i + 1));
+		}
+		const wifiNets = many(values, "wifi-net");
+		for (const net of wifiNets) {
+			if (!/^[a-z0-9_-]{1,16}$/.test(net)) throw new Error(`--wifi-net ${JSON.stringify(net)}: a network name is [a-z0-9_-]{1,16}`);
+		}
+		if (wifiNets.length === 0) {
+			io.stderr.write("note: no --wifi-net given; wifi:<net> purposes were NOT checked\n");
+		}
+		const purposes = defaultCheckPurposes(wifiNets);
+		validateCheckPurposes(purposes);
+		const result = checkFleetIds(entries, purposes);
+		if (values.has("json")) io.stdout.write(`${JSON.stringify(result)}\n`);
+		else {
+			io.stdout.write(
+				`${JSON.stringify({ ok: result.ok, identifiers: result.identifiers, entries: result.entries, purposes_checked: purposes.length, collisions: result.collisions.length, collision_probability: result.collisionProbability })}\n`,
+			);
+		}
+		if (!result.ok) {
+			for (const collision of result.collisions) {
+				const kind = collision.samePurpose ? `purpose ${collision.older.purpose}` : "a shared path";
+				const suggestion = collision.suggestion
+					? `fix: move the newer identifier to ${collision.suggestion.id}#${collision.suggestion.idxBump} (record idx_bump: ${collision.suggestion.idxBump})`
+					: "fix: no free suffix found";
+				io.stderr.write(
+					`collision on ${kind}: ${collision.older.id} (line ${collision.older.line}, ${collision.older.purpose}) and ${collision.newer.id} (line ${collision.newer.line}, ${collision.newer.purpose}) both derive ${collision.path} — ${suggestion}\n`,
+				);
+			}
+			return EXIT_FAILED;
+		}
+		return EXIT_OK;
+	};
+
+	if (ids === "-") {
+		return readBoundedStdin(io, MAX_IDS_BYTES).then((bytes) => run(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+	}
+	return Promise.resolve(run(new TextDecoder("utf-8", { fatal: true }).decode(readBoundedFile(ids, MAX_IDS_BYTES))));
+}
+
+/** Seed file -> master key, with the shared warnings. */
+function loadMaster(seedFile: string, allowInsecure: boolean, io: CliIo): HDKey {
+	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
+	const text = readSeedFile(seedFile, { allowInsecure, warn });
+	if (isPublishedTestMnemonic(text)) {
+		warn("warning: the seed is a PUBLISHED BIP-39 test mnemonic — every value derived from it is public. Never use it for real devices.");
+	}
+	return fleetMasterFromMnemonicText(text);
+}
+
+async function cmdFleetDerive(args: readonly string[], io: CliIo): Promise<number> {
+	const { values, help } = parseFlags(args, {
+		"seed-file": { kind: "value" },
+		request: { kind: "value" },
+		"allow-insecure-seed-file": { kind: "boolean" },
+	});
+	if (help) {
+		io.stdout.write(`${HELP_DERIVE}\n`);
+		return EXIT_OK;
+	}
+	const seedFile = one(values, "seed-file");
+	const request = one(values, "request");
+	if (seedFile === undefined) throw new UsageError("--seed-file is required");
+	if (request === undefined) throw new UsageError("--request is required (a file, or - for stdin)");
+	const allowInsecure = values.has("allow-insecure-seed-file");
+
+	const master = loadMaster(seedFile, allowInsecure, io);
+	const bytes = request === "-" ? await readBoundedStdin(io, FLEET_MAX_REQUEST_BYTES) : readBoundedFile(request, FLEET_MAX_REQUEST_BYTES);
+	const parsed = parseFleetRequest(bytes);
+	io.stdout.write(`${serializeFleetResponse(deriveFleet(master, parsed).response)}\n`);
+	return EXIT_OK;
+}
+
+async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number> {
+	const { values, help } = parseFlags(args, {
+		"seed-file": { kind: "value" },
+		"allow-insecure-seed-file": { kind: "boolean" },
+	});
+	if (help) {
+		io.stdout.write(`${HELP_SERVE}\n`);
+		return EXIT_OK;
+	}
+	const seedFile = one(values, "seed-file") ?? DEFAULT_SEED_FILE;
+	return (
+		await serve(seedFile, { ...io, now: io.now, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS }, { allowInsecure: values.has("allow-insecure-seed-file") })
+	).exitCode;
+}
+
+/** The CLI, with its I/O injected for tests. Returns the process exit code. */
+export async function main(argv: readonly string[], io: CliIo): Promise<number> {
+	try {
+		if (argv.length === 0) {
+			io.stderr.write(`${HELP}\n`);
+			return EXIT_USAGE;
+		}
+		const [command, subcommand, ...rest] = argv;
+		if (command === "help" || command === "--help" || command === "-h") {
+			const topic = command === "help" ? subcommand : undefined;
+			const topic2 = command === "help" ? rest[0] : undefined;
+			if (topic === "fleet" && topic2 && HELP_BY_COMMAND[topic2]) io.stdout.write(`${HELP_BY_COMMAND[topic2]}\n`);
+			else io.stdout.write(`${HELP}\n`);
+			return EXIT_OK;
+		}
+		if (command === "fleet" && subcommand === undefined) {
+			io.stderr.write(`${HELP}\n`);
+			return EXIT_USAGE;
+		}
+		if (command === "fleet" && subcommand && subcommand in HELP_BY_COMMAND) {
+			switch (subcommand) {
+				case "index":
+					return cmdFleetIndex(rest, io);
+				case "check":
+					return await cmdFleetCheck(rest, io);
+				case "derive":
+					return await cmdFleetDerive(rest, io);
+				case "serve":
+					return await cmdFleetServe(rest, io);
+			}
+		}
+		if (command === "fleet" && (subcommand === "--help" || subcommand === "help")) {
+			// `bip85kms fleet help <command>` / `bip85kms fleet --help <command>`
+			const topic = rest[0];
+			io.stdout.write(topic && HELP_BY_COMMAND[topic] ? `${HELP_BY_COMMAND[topic]}\n` : `${HELP}\n`);
+			return EXIT_OK;
+		}
+		throw new UsageError(`unknown command ${JSON.stringify(argv.join(" "))}; run "bip85kms help"`);
+	} catch (error) {
+		const usage = error instanceof UsageError;
+		const message = error instanceof Error ? oneLine(error.message) : "unexpected error";
+		io.stderr.write(`bip85kms: ${usage ? "usage error" : "error"}: ${message}\n`);
+		if (usage) io.stderr.write(`run "bip85kms help" for usage\n`);
+		return usage ? EXIT_USAGE : EXIT_FAILED;
+	}
+}
+
+// Run only when executed directly (tests and the bundle both import main()).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	const io: CliIo = {
+		stdin: process.stdin,
+		stdinIsTTY: Boolean(process.stdin.isTTY),
+		stdout: process.stdout,
+		stderr: process.stderr,
+		env: process.env,
+	};
+	main(process.argv.slice(2), io).then(
+		(code) => {
+			process.exitCode = code;
+			// Do not linger on a stdin that was never closed.
+			process.stdin.pause();
+		},
+		(error) => {
+			process.stderr.write(`bip85kms: error: ${oneLine(String(error))}\n`);
+			process.exitCode = EXIT_FAILED;
+		},
+	);
+}
