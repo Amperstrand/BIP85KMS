@@ -115,12 +115,14 @@ export function parseFleetRequest(raw: Uint8Array | string): FleetRequest {
 			);
 		}
 	}
-	for (const key of REQUIRED_KEYS) {
-		if (!Object.prototype.hasOwnProperty.call(record, key)) bad("MISSING_KEY", `missing required key "${key}"`);
-	}
-
+	// The scheme decides WHICH schema applies, so a foreign one is refused
+	// before any field of this schema is looked at.
+	if (!Object.prototype.hasOwnProperty.call(record, "scheme")) bad("MISSING_KEY", 'missing required key "scheme"');
 	if (record.scheme !== FLEET_SCHEME) {
 		bad("UNKNOWN_SCHEME", `scheme must be "${FLEET_SCHEME}" (got a different or non-string value)`);
+	}
+	for (const key of REQUIRED_KEYS) {
+		if (key !== "scheme" && !Object.prototype.hasOwnProperty.call(record, key)) bad("MISSING_KEY", `missing required key "${key}"`);
 	}
 
 	if (!isFleetId(record.id)) {

@@ -2,27 +2,21 @@
 	"_notice": {
 		"purpose": "Golden vectors of the conwrt fleet scheme, for regression tests and for other stacks (the Python reference, a conwrt client) to prove they derive identical values.",
 		"scheme": "conwrt-bip85-v1",
-		"not_a_secret": "Every value here is derived from a mnemonic that is PUBLISHED BIP-39 TEST DATA. Anyone can compute these. Never use these mnemonics, or any value in this file, on a real device.",
+		"not_a_secret": "Every value here is derived from ONE mnemonic that is PUBLISHED BIP-39 TEST DATA (the 12-word zero-entropy vector). Anyone can compute these. Never use this mnemonic, or any value in this file, on a real device.",
 		"generated_by": "scripts/generate-fleet-goldens.ts (npm run goldens:fleet) — do not edit by hand.",
 		"request": "The request as sent on stdin / to derive (JSON.stringify of this object is the exact request text).",
-		"trace": "Per purpose: the unkeyed index, the path, the BIP-85 application number (null for NIP-06) and the hex of the bytes fed to the key adapter (null for NIP-06).",
+		"trace": "Per purpose: the unkeyed index, the path, the BIP-85 application number (null for NIP-06) and the hex of the bytes the key source handed over (64 bytes of BIP-85 entropy, or the 32-byte NIP-06 key).",
 		"response": "The exact response object; JSON.stringify of it is the exact stdout line."
 	},
 	"scheme": "conwrt-bip85-v1",
-	"seeds": {
-		"bip39-test-12": {
-			"mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
-			"note": "The published 12-word BIP-39 test vector (`abandon … about`, 128 bits of zero entropy). 12 words do not satisfy the 24-word fleet seed policy, so these vectors are reproducible through the library only (deriveFleet on the master key), not through `fleet derive --seed-file`."
-		},
-		"bip39-test-24": {
-			"mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
-			"note": "The published 24-word BIP-39 test vector (`abandon … art`, 256 bits of zero entropy). It satisfies the 24-word fleet seed policy, so these vectors are reproducible end to end: `bip85kms fleet derive --seed-file <0400 file holding it> --request …` and `fleet serve`."
-		}
+	"seed": {
+		"name": "bip39-zero-entropy-12",
+		"mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+		"note": "The published 12-word BIP-39 test vector (`abandon … about`, 128 bits of zero entropy). Its BIP-32 root key is published in BIP-86 (test vector 1). 12 words are a legal fleet seed length, so every vector is reproducible end to end: write this mnemonic to a 0400 file and run `bip85kms fleet derive --seed-file <file> --request …` or `fleet serve`."
 	},
 	"vectors": [
 		{
 			"name": "device-a-all-purposes",
-			"seed": "bip39-test-12",
 			"request": {
 				"scheme": "conwrt-bip85-v1",
 				"id": "mac:020000000001",
@@ -43,49 +37,49 @@
 					"index": 33866236,
 					"path": "m/83696968'/707764'/20'/33866236'",
 					"app": 707764,
-					"entropyHex": "39157abc70774dcc223a94e47021d63760d98cdbadfbd0f41dd516d4ec779db3b5c7a21b1e069841ee7bcac472d526a737c80a771dd581a4bc30f0259c51ba3c"
+					"keyHex": "39157abc70774dcc223a94e47021d63760d98cdbadfbd0f41dd516d4ec779db3b5c7a21b1e069841ee7bcac472d526a737c80a771dd581a4bc30f0259c51ba3c"
 				},
 				"wifi:fleet": {
 					"index": 1684259491,
 					"path": "m/83696968'/128169'/32'/1684259491'",
 					"app": 128169,
-					"entropyHex": "1028165f75fefb8676eecc9c6ce867040e83180013433a1542faee965affe1ab"
+					"keyHex": "1028165f75fefb8676eecc9c6ce867040e83180013433a1542faee965affe1abdabd660a0189bbab575bbfafda943d6aa813bd65056eb1f2d07ab00837d2508e"
 				},
 				"wg": {
 					"index": 2003710288,
 					"path": "m/83696968'/128169'/32'/2003710288'",
 					"app": 128169,
-					"entropyHex": "0a924301fa7e55ac4a09df50036931475be454a3d21b406cbfcfabac83c3a94e"
+					"keyHex": "0a924301fa7e55ac4a09df50036931475be454a3d21b406cbfcfabac83c3a94e1ff611c447ca974cf9fb3c801b3cb8d87501b3b80782972840f19a7ecd875875"
 				},
 				"wg_psk": {
 					"index": 1677433291,
 					"path": "m/83696968'/128169'/32'/1677433291'",
 					"app": 128169,
-					"entropyHex": "33310d46e615716d0cff20d9c49666ac36076af4c8fd28a91e487405e6fed321"
+					"keyHex": "33310d46e615716d0cff20d9c49666ac36076af4c8fd28a91e487405e6fed321d5995e656d7f02932e49b9fec51617b5fdf44fd143b5d5d12f3e2628048a5d11"
 				},
 				"provision_key": {
 					"index": 676097791,
 					"path": "m/83696968'/128169'/32'/676097791'",
 					"app": 128169,
-					"entropyHex": "faa9c73528993f75cf7f9cf4b245693a45e59039dee70428468b7a26b7f75aa1"
+					"keyHex": "faa9c73528993f75cf7f9cf4b245693a45e59039dee70428468b7a26b7f75aa1df6a8f3ae8ba6e2d10aab96171804e55dd63ef966b10e7076c3ad99851b3c9c4"
 				},
 				"ssh_hostkey": {
 					"index": 1380286033,
 					"path": "m/83696968'/128169'/32'/1380286033'",
 					"app": 128169,
-					"entropyHex": "30346dfb4b372e2d62a0ed93f57c754a4bc00465185947febd9ec9781646ab3d"
+					"keyHex": "30346dfb4b372e2d62a0ed93f57c754a4bc00465185947febd9ec9781646ab3dcf5c2b17fb2c131a65526b6a4482ee5183e897955de1fb95316699d71433331b"
 				},
 				"nostr": {
 					"index": 240637678,
 					"path": "m/44'/1237'/240637678'/0/0",
 					"app": null,
-					"entropyHex": null
+					"keyHex": "46d31f2afe825d93e2f16e0f080515d6ae2077322c224992ab970bc9dbd7a44d"
 				},
 				"age": {
 					"index": 1735324919,
 					"path": "m/83696968'/128169'/32'/1735324919'",
 					"app": 128169,
-					"entropyHex": "0ab10640055639875ec332ffe5e569bd66ebbc84521897e746dfe45e998b7dd2"
+					"keyHex": "0ab10640055639875ec332ffe5e569bd66ebbc84521897e746dfe45e998b7dd2cfa4cca9fd4554fa46f3c27c5eeb557cff1b7943ff544b3494dffbd09b46fa28"
 				}
 			},
 			"response": {
@@ -144,7 +138,6 @@
 		},
 		{
 			"name": "device-a-public-only",
-			"seed": "bip39-test-12",
 			"request": {
 				"scheme": "conwrt-bip85-v1",
 				"id": "mac:020000000001",
@@ -165,49 +158,49 @@
 					"index": 33866236,
 					"path": "m/83696968'/707764'/20'/33866236'",
 					"app": 707764,
-					"entropyHex": "39157abc70774dcc223a94e47021d63760d98cdbadfbd0f41dd516d4ec779db3b5c7a21b1e069841ee7bcac472d526a737c80a771dd581a4bc30f0259c51ba3c"
+					"keyHex": "39157abc70774dcc223a94e47021d63760d98cdbadfbd0f41dd516d4ec779db3b5c7a21b1e069841ee7bcac472d526a737c80a771dd581a4bc30f0259c51ba3c"
 				},
 				"wifi:fleet": {
 					"index": 1684259491,
 					"path": "m/83696968'/128169'/32'/1684259491'",
 					"app": 128169,
-					"entropyHex": "1028165f75fefb8676eecc9c6ce867040e83180013433a1542faee965affe1ab"
+					"keyHex": "1028165f75fefb8676eecc9c6ce867040e83180013433a1542faee965affe1abdabd660a0189bbab575bbfafda943d6aa813bd65056eb1f2d07ab00837d2508e"
 				},
 				"wg": {
 					"index": 2003710288,
 					"path": "m/83696968'/128169'/32'/2003710288'",
 					"app": 128169,
-					"entropyHex": "0a924301fa7e55ac4a09df50036931475be454a3d21b406cbfcfabac83c3a94e"
+					"keyHex": "0a924301fa7e55ac4a09df50036931475be454a3d21b406cbfcfabac83c3a94e1ff611c447ca974cf9fb3c801b3cb8d87501b3b80782972840f19a7ecd875875"
 				},
 				"wg_psk": {
 					"index": 1677433291,
 					"path": "m/83696968'/128169'/32'/1677433291'",
 					"app": 128169,
-					"entropyHex": "33310d46e615716d0cff20d9c49666ac36076af4c8fd28a91e487405e6fed321"
+					"keyHex": "33310d46e615716d0cff20d9c49666ac36076af4c8fd28a91e487405e6fed321d5995e656d7f02932e49b9fec51617b5fdf44fd143b5d5d12f3e2628048a5d11"
 				},
 				"provision_key": {
 					"index": 676097791,
 					"path": "m/83696968'/128169'/32'/676097791'",
 					"app": 128169,
-					"entropyHex": "faa9c73528993f75cf7f9cf4b245693a45e59039dee70428468b7a26b7f75aa1"
+					"keyHex": "faa9c73528993f75cf7f9cf4b245693a45e59039dee70428468b7a26b7f75aa1df6a8f3ae8ba6e2d10aab96171804e55dd63ef966b10e7076c3ad99851b3c9c4"
 				},
 				"ssh_hostkey": {
 					"index": 1380286033,
 					"path": "m/83696968'/128169'/32'/1380286033'",
 					"app": 128169,
-					"entropyHex": "30346dfb4b372e2d62a0ed93f57c754a4bc00465185947febd9ec9781646ab3d"
+					"keyHex": "30346dfb4b372e2d62a0ed93f57c754a4bc00465185947febd9ec9781646ab3dcf5c2b17fb2c131a65526b6a4482ee5183e897955de1fb95316699d71433331b"
 				},
 				"nostr": {
 					"index": 240637678,
 					"path": "m/44'/1237'/240637678'/0/0",
 					"app": null,
-					"entropyHex": null
+					"keyHex": "46d31f2afe825d93e2f16e0f080515d6ae2077322c224992ab970bc9dbd7a44d"
 				},
 				"age": {
 					"index": 1735324919,
 					"path": "m/83696968'/128169'/32'/1735324919'",
 					"app": 128169,
-					"entropyHex": "0ab10640055639875ec332ffe5e569bd66ebbc84521897e746dfe45e998b7dd2"
+					"keyHex": "0ab10640055639875ec332ffe5e569bd66ebbc84521897e746dfe45e998b7dd2cfa4cca9fd4554fa46f3c27c5eeb557cff1b7943ff544b3494dffbd09b46fa28"
 				}
 			},
 			"response": {
@@ -258,7 +251,6 @@
 		},
 		{
 			"name": "device-b-all-purposes",
-			"seed": "bip39-test-12",
 			"request": {
 				"scheme": "conwrt-bip85-v1",
 				"id": "mac:020000000002",
@@ -279,49 +271,49 @@
 					"index": 1779196156,
 					"path": "m/83696968'/707764'/20'/1779196156'",
 					"app": 707764,
-					"entropyHex": "81c314691eece58676166d5ff3c8bb9721662ca2dda484b0978102c0b7154142d1d017f308cb7c7a75401a3aba638a1576f00348f59491d8a19aaaf6244d434b"
+					"keyHex": "81c314691eece58676166d5ff3c8bb9721662ca2dda484b0978102c0b7154142d1d017f308cb7c7a75401a3aba638a1576f00348f59491d8a19aaaf6244d434b"
 				},
 				"wifi:fleet": {
 					"index": 873327387,
 					"path": "m/83696968'/128169'/32'/873327387'",
 					"app": 128169,
-					"entropyHex": "a64c9f8407c60fdead1423f920cb32087b97499b200ba818f0a3f37c08223b86"
+					"keyHex": "a64c9f8407c60fdead1423f920cb32087b97499b200ba818f0a3f37c08223b86773db64355a2f6a75876bde7c19f5946f6ae66825737497e45c33599f4012c73"
 				},
 				"wg": {
 					"index": 1742846165,
 					"path": "m/83696968'/128169'/32'/1742846165'",
 					"app": 128169,
-					"entropyHex": "edbdad4f69cd403569e8676d989e53a7a6e21e45e4a5a427ec68a003b6173d33"
+					"keyHex": "edbdad4f69cd403569e8676d989e53a7a6e21e45e4a5a427ec68a003b6173d33f793a993921624db42041e9a3daa95f187de7b4e08287ab04e0fb64f1046285b"
 				},
 				"wg_psk": {
 					"index": 881371261,
 					"path": "m/83696968'/128169'/32'/881371261'",
 					"app": 128169,
-					"entropyHex": "e9bcd087b662f64ec916b155eba6b62ee4ef6c8ff8201b2ac734b9ed504ed410"
+					"keyHex": "e9bcd087b662f64ec916b155eba6b62ee4ef6c8ff8201b2ac734b9ed504ed410dc7c79aaa88e142ec6dd1eed5322be1b64c048d9bd91911598f335847d1fefd3"
 				},
 				"provision_key": {
 					"index": 1149267288,
 					"path": "m/83696968'/128169'/32'/1149267288'",
 					"app": 128169,
-					"entropyHex": "5b4e7c77fee2f85651da7aeda31de718ba4a6d92935925f544117db2e6f7f03f"
+					"keyHex": "5b4e7c77fee2f85651da7aeda31de718ba4a6d92935925f544117db2e6f7f03fa66d1d467ddde8bd53f8afa4ebc580adfce0f65e98e459240ff4cee47b3e63df"
 				},
 				"ssh_hostkey": {
 					"index": 344446384,
 					"path": "m/83696968'/128169'/32'/344446384'",
 					"app": 128169,
-					"entropyHex": "e11c596ddaa21cf177c5bc9da6cf4b98abe442f96877f8f7c4eba313a22d5ba6"
+					"keyHex": "e11c596ddaa21cf177c5bc9da6cf4b98abe442f96877f8f7c4eba313a22d5ba63aa37f6773332c371afa200005aa97956163fecfdd6f59cfbb331665632dda97"
 				},
 				"nostr": {
 					"index": 689109422,
 					"path": "m/44'/1237'/689109422'/0/0",
 					"app": null,
-					"entropyHex": null
+					"keyHex": "877983612c6f3f692e97d3963574fc810792bd960ecd2e3c701e4f7adf185aec"
 				},
 				"age": {
 					"index": 1057957948,
 					"path": "m/83696968'/128169'/32'/1057957948'",
 					"app": 128169,
-					"entropyHex": "19fe957645a474ffe338aaa14ff189de716d522386c2874211c58e2bfee2e64d"
+					"keyHex": "19fe957645a474ffe338aaa14ff189de716d522386c2874211c58e2bfee2e64d7e662113e3fae0024c54e9fdf595430922beb79d26ef8b80c33269be6565ef2b"
 				}
 			},
 			"response": {
@@ -380,7 +372,6 @@
 		},
 		{
 			"name": "device-a-collision-suffix-1",
-			"seed": "bip39-test-12",
 			"request": {
 				"scheme": "conwrt-bip85-v1",
 				"id": "mac:020000000001#1",
@@ -396,19 +387,19 @@
 					"index": 1398891468,
 					"path": "m/83696968'/707764'/20'/1398891468'",
 					"app": 707764,
-					"entropyHex": "4586ac89d87523b4ac9a7e0239a40ac47bf4048ccb82d49e0d2886fb9b9e8939d6f14b97f380d60568e1aacf2ca252f00da2aeabb5da875cb94307674a5ed594"
+					"keyHex": "4586ac89d87523b4ac9a7e0239a40ac47bf4048ccb82d49e0d2886fb9b9e8939d6f14b97f380d60568e1aacf2ca252f00da2aeabb5da875cb94307674a5ed594"
 				},
 				"wifi:guest": {
 					"index": 1338625910,
 					"path": "m/83696968'/128169'/32'/1338625910'",
 					"app": 128169,
-					"entropyHex": "ea41fcc5b5bcc9b552aa3edb61951eb236ef1d429546203cf1aebc884bc376b9"
+					"keyHex": "ea41fcc5b5bcc9b552aa3edb61951eb236ef1d429546203cf1aebc884bc376b9bd308f5c9dacac30be5bfc3c59c7e5e85f93d3e76c8955810ca593e598979307"
 				},
 				"nostr": {
 					"index": 155020839,
 					"path": "m/44'/1237'/155020839'/0/0",
 					"app": null,
-					"entropyHex": null
+					"keyHex": "8a15fac8cb5278a676c08411dd34ce018f0b9eb8ef3d213786079cc77b56a835"
 				}
 			},
 			"response": {
@@ -431,421 +422,6 @@
 						"path": "m/44'/1237'/155020839'/0/0",
 						"value": "nsec13g2l4jxt2fu2vakqssga6dxwqx8sh84cau7jzduxq7wvw76k4q6s36qc43",
 						"public": "npub1zyn3x08k6xd2pz30c0sf0enlajgef7htj2sq54pufjllnr6mgdpspxw83n"
-					}
-				}
-			}
-		},
-		{
-			"name": "device-a-all-purposes",
-			"seed": "bip39-test-24",
-			"request": {
-				"scheme": "conwrt-bip85-v1",
-				"id": "mac:020000000001",
-				"purposes": [
-					"root_pw",
-					"wifi:fleet",
-					"wg",
-					"wg_psk",
-					"provision_key",
-					"ssh_hostkey",
-					"nostr",
-					"age"
-				],
-				"public_only": false
-			},
-			"trace": {
-				"root_pw": {
-					"index": 33866236,
-					"path": "m/83696968'/707764'/20'/33866236'",
-					"app": 707764,
-					"entropyHex": "56c2482fe3e19778506fc353db7e307df7717734a7c6b3bea5c8c928cea9e1bb9125081ea1f12d235ca30774be4179d06943ac9bd90f0d43275dd9dc24fcc231"
-				},
-				"wifi:fleet": {
-					"index": 1684259491,
-					"path": "m/83696968'/128169'/32'/1684259491'",
-					"app": 128169,
-					"entropyHex": "0f5dacaa7081807231e4687317d58ac586107faf810bbfdc57a877442ff86393"
-				},
-				"wg": {
-					"index": 2003710288,
-					"path": "m/83696968'/128169'/32'/2003710288'",
-					"app": 128169,
-					"entropyHex": "4ab889f319aa216b0fe3e8adaf922ef1960f87e96137738bba82e9b9ad14617d"
-				},
-				"wg_psk": {
-					"index": 1677433291,
-					"path": "m/83696968'/128169'/32'/1677433291'",
-					"app": 128169,
-					"entropyHex": "80014198caacc905de9309d9dda25a6b159c38aa7bf9bb1a857110e5852f27ba"
-				},
-				"provision_key": {
-					"index": 676097791,
-					"path": "m/83696968'/128169'/32'/676097791'",
-					"app": 128169,
-					"entropyHex": "4813d1a7dc8b35f742837f123b54e176d35dc0735fde961f34e6d1dc4a4c1e65"
-				},
-				"ssh_hostkey": {
-					"index": 1380286033,
-					"path": "m/83696968'/128169'/32'/1380286033'",
-					"app": 128169,
-					"entropyHex": "acdd55abe2d0445dbf26ad666fa9d0e4c3819604bc72bd47d59cf4e00451372d"
-				},
-				"nostr": {
-					"index": 240637678,
-					"path": "m/44'/1237'/240637678'/0/0",
-					"app": null,
-					"entropyHex": null
-				},
-				"age": {
-					"index": 1735324919,
-					"path": "m/83696968'/128169'/32'/1735324919'",
-					"app": 128169,
-					"entropyHex": "ef335167b0fc3f90bf2eee97a44b95111ea250263d2ce538ec0bb67d47147f4e"
-				}
-			},
-			"response": {
-				"scheme": "conwrt-bip85-v1",
-				"values": {
-					"root_pw": {
-						"app": 707764,
-						"path": "m/83696968'/707764'/20'/33866236'",
-						"value": "VsJIL+Phl3hQb8NT234w",
-						"public": null
-					},
-					"wifi:fleet": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1684259491'",
-						"value": "0f5dacaa7081807231e4687317d58ac586107faf810bbfdc57a877442ff86393",
-						"public": null
-					},
-					"wg": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/2003710288'",
-						"value": "SLiJ8xmqIWsP4+itr5Iu8ZYPh+lhN3OLuoLpua0UYX0=",
-						"public": "GVXQ6naAtvArFg7Cgh5eUpxs6UsAdGaFEevzdPheQkc="
-					},
-					"wg_psk": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1677433291'",
-						"value": "gAFBmMqsyQXekwnZ3aJaaxWcOKp7+bsahXEQ5YUvJ7o=",
-						"public": null
-					},
-					"provision_key": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/676097791'",
-						"value": "4813d1a7dc8b35f742837f123b54e176d35dc0735fde961f34e6d1dc4a4c1e65",
-						"public": null
-					},
-					"ssh_hostkey": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1380286033'",
-						"value": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACDi7kPDDudiWgpSK9v9DD2XC1mK6VwSpZQt5mz8hhU/lAAAAIjep6yp3qes\nqQAAAAtzc2gtZWQyNTUxOQAAACDi7kPDDudiWgpSK9v9DD2XC1mK6VwSpZQt5mz8hhU/lA\nAAAECs3VWr4tBEXb8mrWZvqdDkw4GWBLxyvUfVnPTgBFE3LeLuQ8MO52JaClIr2/0MPZcL\nWYrpXBKllC3mbPyGFT+UAAAAAAECAwQF\n-----END OPENSSH PRIVATE KEY-----\n",
-						"public": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLuQ8MO52JaClIr2/0MPZcLWYrpXBKllC3mbPyGFT+U"
-					},
-					"nostr": {
-						"app": null,
-						"path": "m/44'/1237'/240637678'/0/0",
-						"value": "nsec1r9y67zp4td430hjcjdr33t2gqtdffglktzlt8074pnj3v7904pfqftltq6",
-						"public": "npub18lcu983zxpck2grgjt8tg8uf0dp74j572p5s8ppcqf4x68e0wvcq3ccs9v"
-					},
-					"age": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1735324919'",
-						"value": "AGE-SECRET-KEY-1AUE4ZEASLSLEP0EWA6T6GJU4ZY02Y5PX85KW2W8VPWM863C50A8QLDR2EY",
-						"public": "age185ndalru9e8astn88cjkgrn0xjluzggs0xk294e8wqt54ee8zffqzqu5wl"
-					}
-				}
-			}
-		},
-		{
-			"name": "device-a-public-only",
-			"seed": "bip39-test-24",
-			"request": {
-				"scheme": "conwrt-bip85-v1",
-				"id": "mac:020000000001",
-				"purposes": [
-					"root_pw",
-					"wifi:fleet",
-					"wg",
-					"wg_psk",
-					"provision_key",
-					"ssh_hostkey",
-					"nostr",
-					"age"
-				],
-				"public_only": true
-			},
-			"trace": {
-				"root_pw": {
-					"index": 33866236,
-					"path": "m/83696968'/707764'/20'/33866236'",
-					"app": 707764,
-					"entropyHex": "56c2482fe3e19778506fc353db7e307df7717734a7c6b3bea5c8c928cea9e1bb9125081ea1f12d235ca30774be4179d06943ac9bd90f0d43275dd9dc24fcc231"
-				},
-				"wifi:fleet": {
-					"index": 1684259491,
-					"path": "m/83696968'/128169'/32'/1684259491'",
-					"app": 128169,
-					"entropyHex": "0f5dacaa7081807231e4687317d58ac586107faf810bbfdc57a877442ff86393"
-				},
-				"wg": {
-					"index": 2003710288,
-					"path": "m/83696968'/128169'/32'/2003710288'",
-					"app": 128169,
-					"entropyHex": "4ab889f319aa216b0fe3e8adaf922ef1960f87e96137738bba82e9b9ad14617d"
-				},
-				"wg_psk": {
-					"index": 1677433291,
-					"path": "m/83696968'/128169'/32'/1677433291'",
-					"app": 128169,
-					"entropyHex": "80014198caacc905de9309d9dda25a6b159c38aa7bf9bb1a857110e5852f27ba"
-				},
-				"provision_key": {
-					"index": 676097791,
-					"path": "m/83696968'/128169'/32'/676097791'",
-					"app": 128169,
-					"entropyHex": "4813d1a7dc8b35f742837f123b54e176d35dc0735fde961f34e6d1dc4a4c1e65"
-				},
-				"ssh_hostkey": {
-					"index": 1380286033,
-					"path": "m/83696968'/128169'/32'/1380286033'",
-					"app": 128169,
-					"entropyHex": "acdd55abe2d0445dbf26ad666fa9d0e4c3819604bc72bd47d59cf4e00451372d"
-				},
-				"nostr": {
-					"index": 240637678,
-					"path": "m/44'/1237'/240637678'/0/0",
-					"app": null,
-					"entropyHex": null
-				},
-				"age": {
-					"index": 1735324919,
-					"path": "m/83696968'/128169'/32'/1735324919'",
-					"app": 128169,
-					"entropyHex": "ef335167b0fc3f90bf2eee97a44b95111ea250263d2ce538ec0bb67d47147f4e"
-				}
-			},
-			"response": {
-				"scheme": "conwrt-bip85-v1",
-				"values": {
-					"root_pw": {
-						"app": 707764,
-						"path": "m/83696968'/707764'/20'/33866236'",
-						"public": null
-					},
-					"wifi:fleet": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1684259491'",
-						"public": null
-					},
-					"wg": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/2003710288'",
-						"public": "GVXQ6naAtvArFg7Cgh5eUpxs6UsAdGaFEevzdPheQkc="
-					},
-					"wg_psk": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1677433291'",
-						"public": null
-					},
-					"provision_key": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/676097791'",
-						"public": null
-					},
-					"ssh_hostkey": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1380286033'",
-						"public": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLuQ8MO52JaClIr2/0MPZcLWYrpXBKllC3mbPyGFT+U"
-					},
-					"nostr": {
-						"app": null,
-						"path": "m/44'/1237'/240637678'/0/0",
-						"public": "npub18lcu983zxpck2grgjt8tg8uf0dp74j572p5s8ppcqf4x68e0wvcq3ccs9v"
-					},
-					"age": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1735324919'",
-						"public": "age185ndalru9e8astn88cjkgrn0xjluzggs0xk294e8wqt54ee8zffqzqu5wl"
-					}
-				}
-			}
-		},
-		{
-			"name": "device-b-all-purposes",
-			"seed": "bip39-test-24",
-			"request": {
-				"scheme": "conwrt-bip85-v1",
-				"id": "mac:020000000002",
-				"purposes": [
-					"root_pw",
-					"wifi:fleet",
-					"wg",
-					"wg_psk",
-					"provision_key",
-					"ssh_hostkey",
-					"nostr",
-					"age"
-				],
-				"public_only": false
-			},
-			"trace": {
-				"root_pw": {
-					"index": 1779196156,
-					"path": "m/83696968'/707764'/20'/1779196156'",
-					"app": 707764,
-					"entropyHex": "367023281080337a5c58a38b9b862caf59a0b834085acec66737c570d0a4cf5b482fa82d4f9cdf97d0c40a6384748285a19bb0739030be4eb118e7c13c0debd5"
-				},
-				"wifi:fleet": {
-					"index": 873327387,
-					"path": "m/83696968'/128169'/32'/873327387'",
-					"app": 128169,
-					"entropyHex": "c4793ab37ef02ee272444b508cccf95774f54dac2f2fc773aaa5c46496d475ed"
-				},
-				"wg": {
-					"index": 1742846165,
-					"path": "m/83696968'/128169'/32'/1742846165'",
-					"app": 128169,
-					"entropyHex": "4cbf5a74917d9de4c122a56856b8dd631c1b2ea969939b34f6633116bff03cb0"
-				},
-				"wg_psk": {
-					"index": 881371261,
-					"path": "m/83696968'/128169'/32'/881371261'",
-					"app": 128169,
-					"entropyHex": "cb2f259dec47e6b265fcaa979d9bd0de4e77e566ac54ca3bd6755413d4a7191e"
-				},
-				"provision_key": {
-					"index": 1149267288,
-					"path": "m/83696968'/128169'/32'/1149267288'",
-					"app": 128169,
-					"entropyHex": "67317d4207a6d0aab78d2ccfb74541321d746c2afff5645533fd29639f5276c5"
-				},
-				"ssh_hostkey": {
-					"index": 344446384,
-					"path": "m/83696968'/128169'/32'/344446384'",
-					"app": 128169,
-					"entropyHex": "1df503e5ca5480e3e851b329415e166951f131122638953aa7826edf6cd7b61a"
-				},
-				"nostr": {
-					"index": 689109422,
-					"path": "m/44'/1237'/689109422'/0/0",
-					"app": null,
-					"entropyHex": null
-				},
-				"age": {
-					"index": 1057957948,
-					"path": "m/83696968'/128169'/32'/1057957948'",
-					"app": 128169,
-					"entropyHex": "2a88bd2227f4858c7ced794ef8d141aa35b2147ff3d2784a6bd60b3a5136e0b6"
-				}
-			},
-			"response": {
-				"scheme": "conwrt-bip85-v1",
-				"values": {
-					"root_pw": {
-						"app": 707764,
-						"path": "m/83696968'/707764'/20'/1779196156'",
-						"value": "NnAjKBCAM3pcWKOLm4Ys",
-						"public": null
-					},
-					"wifi:fleet": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/873327387'",
-						"value": "c4793ab37ef02ee272444b508cccf95774f54dac2f2fc773aaa5c46496d475ed",
-						"public": null
-					},
-					"wg": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1742846165'",
-						"value": "SL9adJF9neTBIqVoVrjdYxwbLqlpk5s09mMxFr/wPHA=",
-						"public": "frjYYiRI/rbHBD/w/oiWlsmuoDmEM9XMfdvwY05eVi0="
-					},
-					"wg_psk": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/881371261'",
-						"value": "yy8lnexH5rJl/KqXnZvQ3k535WasVMo71nVUE9SnGR4=",
-						"public": null
-					},
-					"provision_key": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1149267288'",
-						"value": "67317d4207a6d0aab78d2ccfb74541321d746c2afff5645533fd29639f5276c5",
-						"public": null
-					},
-					"ssh_hostkey": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/344446384'",
-						"value": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACDf+RXX55XP1Cjdw/Lc6U50ZM5zSZhcbdKE/AWLQ6D1cgAAAIinDfv4pw37\n+AAAAAtzc2gtZWQyNTUxOQAAACDf+RXX55XP1Cjdw/Lc6U50ZM5zSZhcbdKE/AWLQ6D1cg\nAAAEAd9QPlylSA4+hRsylBXhZpUfExEiY4lTqngm7fbNe2Gt/5Fdfnlc/UKN3D8tzpTnRk\nznNJmFxt0oT8BYtDoPVyAAAAAAECAwQF\n-----END OPENSSH PRIVATE KEY-----\n",
-						"public": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN/5Fdfnlc/UKN3D8tzpTnRkznNJmFxt0oT8BYtDoPVy"
-					},
-					"nostr": {
-						"app": null,
-						"path": "m/44'/1237'/689109422'/0/0",
-						"value": "nsec14vq0el8ally4u3dp2egpp0lgj7tl29600zysr8fqh43s2j6pmd5s88tvv3",
-						"public": "npub1sgvklxpu7s83lnwtfqz9a70lf8670t59laquvqww696u7gz8qgesz8h5n2"
-					},
-					"age": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1057957948'",
-						"value": "AGE-SECRET-KEY-192YT6G387JZCCL8D0980352P4G6MY9RL70F8SJNT6C9N55FKUZMQGDHD5E",
-						"public": "age1mc4nzyh7067gu635a6t0w47avcsa6d64sqn0dz906agtl52kyv2s36g4qw"
-					}
-				}
-			}
-		},
-		{
-			"name": "device-a-collision-suffix-1",
-			"seed": "bip39-test-24",
-			"request": {
-				"scheme": "conwrt-bip85-v1",
-				"id": "mac:020000000001#1",
-				"purposes": [
-					"root_pw",
-					"wifi:guest",
-					"nostr"
-				],
-				"public_only": false
-			},
-			"trace": {
-				"root_pw": {
-					"index": 1398891468,
-					"path": "m/83696968'/707764'/20'/1398891468'",
-					"app": 707764,
-					"entropyHex": "14f55f1b581e195a0e5d9b5b21bd2644f8cb9b44c7e497914efe1bea24f44babceb8c7889086e1d67eb99b909be118089d479d29ccb3e77cbe453c6d3a082027"
-				},
-				"wifi:guest": {
-					"index": 1338625910,
-					"path": "m/83696968'/128169'/32'/1338625910'",
-					"app": 128169,
-					"entropyHex": "c6ee5649b500e6f6e2fc6f2a4ce63a18b78fa4e06a8b8f5e956f9b318e1243dd"
-				},
-				"nostr": {
-					"index": 155020839,
-					"path": "m/44'/1237'/155020839'/0/0",
-					"app": null,
-					"entropyHex": null
-				}
-			},
-			"response": {
-				"scheme": "conwrt-bip85-v1",
-				"values": {
-					"root_pw": {
-						"app": 707764,
-						"path": "m/83696968'/707764'/20'/1398891468'",
-						"value": "FPVfG1geGVoOXZtbIb0m",
-						"public": null
-					},
-					"wifi:guest": {
-						"app": 128169,
-						"path": "m/83696968'/128169'/32'/1338625910'",
-						"value": "c6ee5649b500e6f6e2fc6f2a4ce63a18b78fa4e06a8b8f5e956f9b318e1243dd",
-						"public": null
-					},
-					"nostr": {
-						"app": null,
-						"path": "m/44'/1237'/155020839'/0/0",
-						"value": "nsec1lfjpm4pv5hdwnhg2va4w29r9wkrysgdr07ma33zsw0ddw593lp9smhwu8r",
-						"public": "npub1752kpc442fwg7q3jcra9kfjqzm38jdxxqeearprv4uhxjv4ad6msaqsx4w"
 					}
 				}
 			}

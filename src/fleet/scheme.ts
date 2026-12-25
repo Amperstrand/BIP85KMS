@@ -51,12 +51,10 @@ export const FLEET_ID_PATTERN = /^mac:[0-9a-f]{12}(?:#[1-9][0-9]*)?$/;
 /** Wi-Fi network name inside the `wifi:<net>` purpose. */
 export const FLEET_WIFI_NAME_PATTERN = /^[a-z0-9_-]{1,16}$/;
 
-/** Purpose grammar. */
+/** Wi-Fi purpose grammar: `wifi:<net>`. */
 export const FLEET_WIFI_PURPOSE_PATTERN = /^wifi:([a-z0-9_-]{1,16})$/;
-export const FLEET_PURPOSE_PATTERN =
-	/^(?:root_pw|ssh_hostkey|wg|wg_psk|nostr|provision_key|age|wifi:[a-z0-9_-]{1,16})$/;
 
-/** Purposes that need no parameter (the `wifi:<net>` family is open-ended). */
+/** Purposes that need no parameter. */
 export const FLEET_FIXED_PURPOSES = [
 	"root_pw",
 	"ssh_hostkey",
@@ -66,6 +64,11 @@ export const FLEET_FIXED_PURPOSES = [
 	"provision_key",
 	"age",
 ] as const;
+
+/** Purpose grammar: a fixed purpose, or `wifi:<net>`. */
+export const FLEET_PURPOSE_PATTERN = new RegExp(
+	`^(?:${[...FLEET_FIXED_PURPOSES, FLEET_WIFI_PURPOSE_PATTERN.source].join("|")})$`,
+);
 
 export type FleetErrorCode =
 	| "BAD_PURPOSE"
@@ -83,6 +86,7 @@ export type FleetErrorCode =
 	| "DUPLICATE_PURPOSE"
 	| "BAD_PUBLIC_ONLY"
 	| "BAD_SEED"
+	| "BAD_SOURCE"
 	| "INSECURE_SEED_FILE"
 	| "SEED_FILE_UNREADABLE";
 
@@ -127,7 +131,7 @@ export function purposeFamily(purpose: string): string {
  *
  * `purpose` and `id` are the exact strings from the grammar (the id INCLUDING
  * any `#n` suffix). The result is in [0, 2^31), the range of a hardened
- * BIP-32 index.
+ * BIP-32 index — which is also the range of a NIP-06 account index.
  *
  * Collision arithmetic. Idx is uniform over 2^31 values, so for n identifiers
  * under one purpose the probability that any two share an index is about

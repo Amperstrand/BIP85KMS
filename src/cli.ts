@@ -7,6 +7,7 @@
  *   bip85kms fleet derive --seed-file <path> --request <file|->
  *                          [--allow-insecure-seed-file]
  *   bip85kms fleet serve  [--seed-file <path>] [--allow-insecure-seed-file]
+ *                          [--audit-file <path>]
  *
  * Exit codes: 0 success · 1 refused or failed · 2 usage error.
  * Nothing here talks to the network, and nothing prompts.
@@ -15,32 +16,31 @@
 import { closeSync, openSync, readSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import type { Readable } from "node:stream";
-import { HDKey } from "@scure/bip32";
 import {
 	checkFleetIds,
 	defaultCheckPurposes,
 	FLEET_FIXED_PURPOSES,
 	FLEET_MAX_REQUEST_BYTES,
 	FLEET_SCHEME,
-	FLEET_SEED_WORDS,
+	FLEET_SEED_WORD_COUNTS,
 	FleetError,
 	fleetIndex,
-	isPublishedTestMnemonic,
 	parseFleetRequest,
 	serializeFleetResponse,
-	validateFleetIdRecord,
 	validateCheckPurposes,
+	validateFleetIdRecord,
 } from "./fleet";
 import { deriveFleet } from "./fleet/derive";
-import { fleetMasterFromMnemonicText } from "./fleet/mnemonic";
 import { purposeDefinition } from "./fleet/purposes";
 import { isFleetId, isFleetPurpose } from "./fleet/scheme";
-import { MAX_SEED_FILE_BYTES, readSeedFile } from "./fleet/node/seed-file";
-import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, readAllInput, serve, ServeError } from "./fleet/node/serve";
+import { MAX_SEED_FILE_BYTES, openSeedFileSource } from "./fleet/node/seed-file-source";
+import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, readAllInput, serve } from "./fleet/node/serve";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILED = 1;
 export const EXIT_USAGE = 2;
+
+const WORD_COUNTS = `${FLEET_SEED_WORD_COUNTS.slice(0, -1).join(", ")} or ${FLEET_SEED_WORD_COUNTS.at(-1)}`;
 
 export const PURPOSE_TABLE = [
 	["root_pw", "BIP-85 PWD BASE64", "m/83696968'/707764'/20'/{idx}'", "20-char password (120 bit)"],
@@ -55,7 +55,7 @@ export const PURPOSE_TABLE = [
 
 const STANDARD_AND_CONVENTION = `
 STANDARDS (what the key material follows)
-  BIP-39 mnemonic -> BIP-32 master key
+  BIP-39 mnemonic (${WORD_COUNTS} words, checksum) -> BIP-32 master key
   Entropy ONLY via BIP-85: m/83696968'/{app}'/..., every segment hardened,
   REGISTERED application numbers only (anything else is refused)
   Nostr keys via NIP-06: m/44'/1237'/{account}'/0/0 from the same master key
@@ -64,11 +64,14 @@ STANDARDS (what the key material follows)
 
 THIS PROJECT'S CONVENTION (not a standard)
   which BIP-85 application a purpose uses, how an identifier becomes an
-  index, and how entropy becomes a key of a given type
+  index (the account index for Nostr), and how entropy becomes a key type
 
 NO DATABASE OF KEYS
   purpose + identifier -> index -> path -> key.  Nothing derived is ever
-  stored; any key is recomputed from the mnemonic plus purpose and id.`;
+  stored; any key is recomputed from the mnemonic plus purpose and id.
+  The seed-file source is the only one today; the derivation asks a key
+  source for bytes and never owns the secret, so a signer-backed source
+  can be added without touching it.`;
 
 export const HELP = `bip85kms — stateless deterministic key derivation
 
@@ -78,6 +81,7 @@ Usage:
   bip85kms fleet derive --seed-file <path> --request <file|->
                          [--allow-insecure-seed-file]
   bip85kms fleet serve  [--seed-file <path>] [--allow-insecure-seed-file]
+                         [--audit-file <path>]
   bip85kms help [fleet <command>]
 
 Scheme ${FLEET_SCHEME}
@@ -107,11 +111,11 @@ Usage:
   bip85kms fleet check --ids <file|-> [--wifi-net <name>]... [--json]
 
   --ids FILE|-        JSON Lines, one identifier per line, in registry order:
-                        {"id": "mac:001122334455", "idx_bump": 1}
-                      idx_bump is optional (0 or absent = no collision suffix).
-                      Other keys in a line are ignored. "-" reads stdin.
+                         {"id": "mac:001122334455", "idx_bump": 1}
+                       idx_bump is optional (0 or absent = no collision suffix).
+                       Other keys in a line are ignored. "-" reads stdin.
   --wifi-net NAME     a Wi-Fi network name to check as wifi:<net>
-                      (repeatable, or comma-separated)
+                       (repeatable, or comma-separated)
   --json              machine-readable summary on stdout
 
 Fails closed (exit 1, naming both identifiers and the purpose) when any two
@@ -133,13 +137,15 @@ Usage:
   bip85kms fleet derive --seed-file <path> --request <file|->
                          [--allow-insecure-seed-file]
 
-  --seed-file PATH    the ${FLEET_SEED_WORDS}-word BIP-39 mnemonic: a regular file
-                      owned by the current uid, mode 0400, at most ${MAX_SEED_FILE_BYTES} bytes
+  --seed-file PATH    the BIP-39 mnemonic (${WORD_COUNTS} English words,
+                       checksum): a regular file owned by the current uid,
+                       mode 0400, at most ${MAX_SEED_FILE_BYTES} bytes.
+                       24 words (256 bits) is what a fleet seed should be.
   --request FILE|-    one JSON request (${FLEET_MAX_REQUEST_BYTES} bytes at most) from a file or stdin:
-                        {"scheme":"${FLEET_SCHEME}","id":"mac:001122334455",
-                         "purposes":["root_pw","wifi:fleet"],"public_only":false}
+                         {"scheme":"${FLEET_SCHEME}","id":"mac:001122334455",
+                          "purposes":["root_pw","wifi:fleet"],"public_only":false}
   --allow-insecure-seed-file
-                      tests only: relaxes the seed file checks, with a warning
+                       tests only: relaxes the seed file checks, with a warning
 
 The request schema is STRICT: exactly scheme, id, purposes, public_only.
 Unknown or missing keys, a foreign scheme, a bad purpose or identifier, and
@@ -152,19 +158,24 @@ const HELP_SERVE = `bip85kms fleet serve — forced-command mode (one request pe
 
 Usage:
   bip85kms fleet serve [--seed-file <path>] [--allow-insecure-seed-file]
+                       [--audit-file <path>]
 
   --seed-file PATH    default ${DEFAULT_SEED_FILE}
+  --audit-file PATH   append the audit line to this file instead of stderr
 
 Reads exactly ONE request (at most ${FLEET_MAX_REQUEST_BYTES} bytes) from stdin,
-writes ONE audit line to stderr (UTC time, caller key fingerprint from
-SSH_KEY_FINGERPRINT if provided, id, purposes, public_only — never a value),
-writes the response JSON to stdout, exits non-zero with a one-line message on
-stderr otherwise. No prompts, no network, no state.
+writes ONE audit line (UTC time, caller key fingerprint, client address,
+id, purposes, public_only — never a value), writes the response JSON to
+stdout, exits non-zero with a one-line message on stderr otherwise.
+No prompts, no network, no state.
 
 authorized_keys line (sshd is the authenticator and the revocation point):
 
   restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
 
+sshd forwards this command's stderr to the CLIENT, so an audit line on
+stderr is not kept on the server: pass --audit-file for a server-side trail.
+The caller's key fingerprint needs "ExposeAuthInfo yes" in sshd_config.
 Threat model: whoever holds that client key can pull ANY identifier's secrets.
 ${STANDARD_AND_CONVENTION}`;
 
@@ -342,18 +353,10 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 		for (const net of wifiNets) {
 			if (!/^[a-z0-9_-]{1,16}$/.test(net)) throw new Error(`--wifi-net ${JSON.stringify(net)}: a network name is [a-z0-9_-]{1,16}`);
 		}
-		if (wifiNets.length === 0) {
-			io.stderr.write("note: no --wifi-net given; wifi:<net> purposes were NOT checked\n");
-		}
 		const purposes = defaultCheckPurposes(wifiNets);
 		validateCheckPurposes(purposes);
 		const result = checkFleetIds(entries, purposes);
-		if (values.has("json")) io.stdout.write(`${JSON.stringify(result)}\n`);
-		else {
-			io.stdout.write(
-				`${JSON.stringify({ ok: result.ok, identifiers: result.identifiers, entries: result.entries, purposes_checked: purposes.length, collisions: result.collisions.length, collision_probability: result.collisionProbability })}\n`,
-			);
-		}
+		// Collisions first (the verdict), then the summary line and notes.
 		if (!result.ok) {
 			for (const collision of result.collisions) {
 				const kind = collision.samePurpose ? `purpose ${collision.older.purpose}` : "a shared path";
@@ -364,25 +367,23 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 					`collision on ${kind}: ${collision.older.id} (line ${collision.older.line}, ${collision.older.purpose}) and ${collision.newer.id} (line ${collision.newer.line}, ${collision.newer.purpose}) both derive ${collision.path} — ${suggestion}\n`,
 				);
 			}
-			return EXIT_FAILED;
 		}
-		return EXIT_OK;
+		if (values.has("json")) io.stdout.write(`${JSON.stringify(result)}\n`);
+		else {
+			io.stdout.write(
+				`${JSON.stringify({ ok: result.ok, identifiers: result.identifiers, entries: result.entries, purposes_checked: purposes.length, collisions: result.collisions.length, collision_probability: result.collisionProbability })}\n`,
+			);
+		}
+		if (wifiNets.length === 0) {
+			io.stderr.write("note: no --wifi-net given; wifi:<net> purposes were NOT checked\n");
+		}
+		return result.ok ? EXIT_OK : EXIT_FAILED;
 	};
 
 	if (ids === "-") {
 		return readBoundedStdin(io, MAX_IDS_BYTES).then((bytes) => run(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
 	}
 	return Promise.resolve(run(new TextDecoder("utf-8", { fatal: true }).decode(readBoundedFile(ids, MAX_IDS_BYTES))));
-}
-
-/** Seed file -> master key, with the shared warnings. */
-function loadMaster(seedFile: string, allowInsecure: boolean, io: CliIo): HDKey {
-	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
-	const text = readSeedFile(seedFile, { allowInsecure, warn });
-	if (isPublishedTestMnemonic(text)) {
-		warn("warning: the seed is a PUBLISHED BIP-39 test mnemonic — every value derived from it is public. Never use it for real devices.");
-	}
-	return fleetMasterFromMnemonicText(text);
 }
 
 async function cmdFleetDerive(args: readonly string[], io: CliIo): Promise<number> {
@@ -399,27 +400,42 @@ async function cmdFleetDerive(args: readonly string[], io: CliIo): Promise<numbe
 	const request = one(values, "request");
 	if (seedFile === undefined) throw new UsageError("--seed-file is required");
 	if (request === undefined) throw new UsageError("--request is required (a file, or - for stdin)");
-	const allowInsecure = values.has("allow-insecure-seed-file");
 
-	const master = loadMaster(seedFile, allowInsecure, io);
-	const bytes = request === "-" ? await readBoundedStdin(io, FLEET_MAX_REQUEST_BYTES) : readBoundedFile(request, FLEET_MAX_REQUEST_BYTES);
-	const parsed = parseFleetRequest(bytes);
-	io.stdout.write(`${serializeFleetResponse(deriveFleet(master, parsed).response)}\n`);
-	return EXIT_OK;
+	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
+	// The seed source is opened first (a misconfigured seed is the operator's
+	// problem), closed last, and is the only thing that ever reads the seed.
+	const source = openSeedFileSource(seedFile, { allowInsecure: values.has("allow-insecure-seed-file"), warn });
+	try {
+		const bytes = request === "-" ? await readBoundedStdin(io, FLEET_MAX_REQUEST_BYTES) : readBoundedFile(request, FLEET_MAX_REQUEST_BYTES);
+		const parsed = parseFleetRequest(bytes);
+		const { response } = await deriveFleet(source, parsed);
+		io.stdout.write(`${serializeFleetResponse(response)}\n`);
+		return EXIT_OK;
+	} finally {
+		source.close();
+	}
 }
 
 async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number> {
 	const { values, help } = parseFlags(args, {
 		"seed-file": { kind: "value" },
 		"allow-insecure-seed-file": { kind: "boolean" },
+		"audit-file": { kind: "value" },
 	});
 	if (help) {
 		io.stdout.write(`${HELP_SERVE}\n`);
 		return EXIT_OK;
 	}
 	const seedFile = one(values, "seed-file") ?? DEFAULT_SEED_FILE;
+	const auditFile = one(values, "audit-file");
+	const allowInsecure = values.has("allow-insecure-seed-file");
+	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
 	return (
-		await serve(seedFile, { ...io, now: io.now, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS }, { allowInsecure: values.has("allow-insecure-seed-file") })
+		await serve(
+			() => openSeedFileSource(seedFile, { allowInsecure, warn }),
+			{ ...io, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS },
+			auditFile === undefined ? {} : { auditFile },
+		)
 	).exitCode;
 }
 

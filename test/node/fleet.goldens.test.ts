@@ -2,40 +2,59 @@
  * Golden vectors of `conwrt-bip85-v1`.
  *
  * The committed file must equal what the code produces today (regression
- * gate) AND what the generator emits (so it cannot be hand-edited). All
- * vectors come from published BIP-39 test mnemonics — see scripts/generate-fleet-goldens.ts.
+ * gate) AND what the generator emits (so it cannot be hand-edited). Every
+ * vector comes from the ONE published BIP-39 test mnemonic — see
+ * scripts/generate-fleet-goldens.ts.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import goldens from "../goldens/fleet-conwrt-bip85-v1.json";
-import { buildFleetGoldens } from "../../scripts/generate-fleet-goldens";
-import { masterFromMnemonic } from "../../src/bip85";
+import { buildFleetGoldens, ALL_PURPOSES } from "../../scripts/generate-fleet-goldens";
 import { deriveFleet, serializeFleetResponse } from "../../src/fleet/derive";
-import { fleetMasterFromMnemonicText, isPublishedTestMnemonic } from "../../src/fleet/mnemonic";
+import { FLEET_SCHEME, fleetIndex, fleetMasterFromSeedText, isPublishedTestMnemonic, PUBLISHED_TEST_MNEMONICS } from "../../src/fleet";
 import { parseFleetRequest, serializeFleetRequest } from "../../src/fleet/request";
-import { BASE64_ALPHABET_RE, FORBIDDEN_SHELL_CHARACTERS } from "./helpers";
+import { MasterKeySource } from "../../src/fleet/source";
+import { BIP86_PUBLISHED_ROOT_XPRV, BASE64_ALPHABET_RE, FORBIDDEN_SHELL_CHARACTERS, TEST_MNEMONIC_12 } from "./helpers";
+
+type Vector = (typeof goldens.vectors)[number];
+type Value = { app: number | null; path: string; value?: string; public?: string | null };
+type Trace = Record<string, { index: number; path: string; app: number | null; keyHex: string }>;
 
 const GOLDENS_URL = new URL("../goldens/fleet-conwrt-bip85-v1.json", import.meta.url);
 
-function masterFor(seedName: string) {
-	const mnemonic = goldens.seeds[seedName as keyof typeof goldens.seeds].mnemonic;
-	// Only the 24-word seed passes the fleet seed policy; the 12-word one is library-only.
-	return seedName === "bip39-test-24" ? fleetMasterFromMnemonicText(mnemonic) : masterFromMnemonic(mnemonic);
+async function derive(vector: Vector): Promise<{ response: ReturnType<typeof JSON.stringify>; trace: unknown }> {
+	const source = MasterKeySource.fromMnemonic(goldens.seed.mnemonic);
+	try {
+		const { response, trace } = await deriveFleet(source, parseFleetRequest(JSON.stringify(vector.request)));
+		return { response: serializeFleetResponse(response), trace };
+	} finally {
+		source.close();
+	}
 }
 
 describe("fleet goldens — the file", () => {
-	it("is exactly what the generator produces (no hand edits)", () => {
-		expect(`${buildFleetGoldens().json}`).toBe(readFileSync(GOLDENS_URL, "utf8"));
+	it("is exactly what the generator produces (no hand edits)", async () => {
+		expect((await buildFleetGoldens()).json).toBe(readFileSync(GOLDENS_URL, "utf8"));
 	});
 
-	it("covers every purpose, two identifiers, a collision suffix, public_only, and only published test seeds", () => {
-		expect(goldens.vectors).toHaveLength(8);
-		for (const seed of Object.values(goldens.seeds)) {
-			expect(isPublishedTestMnemonic(seed.mnemonic)).toBe(true);
-		}
+	it("is derived from ONE mnemonic, and that mnemonic is published test data", () => {
+		expect(goldens.seed.name).toBe("bip39-zero-entropy-12");
+		expect(goldens.seed.mnemonic).toBe(TEST_MNEMONIC_12);
+		expect(goldens.seed.mnemonic.split(" ")).toHaveLength(12);
+		expect(PUBLISHED_TEST_MNEMONICS).toContain(goldens.seed.mnemonic);
+		expect(isPublishedTestMnemonic(goldens.seed.mnemonic)).toBe(true);
+		// Its root key is the one BIP-86 publishes: nothing about this seed is private.
+		expect(fleetMasterFromSeedText(goldens.seed.mnemonic).privateExtendedKey).toBe(BIP86_PUBLISHED_ROOT_XPRV);
+		// 12 words are a legal fleet seed length, so the file is reproducible end to end
+		// through `fleet derive --seed-file` (test/node/fleet.cli.test.ts does exactly that).
+	});
+
+	it("covers every purpose, two identifiers, a collision suffix and public_only", () => {
+		expect(goldens.scheme).toBe(FLEET_SCHEME);
+		expect(goldens.vectors).toHaveLength(4);
 		const purposes = new Set<string>();
 		for (const vector of goldens.vectors) {
-			expect(vector.request.scheme).toBe("conwrt-bip85-v1");
+			expect(vector.request.scheme).toBe(FLEET_SCHEME);
 			for (const purpose of vector.request.purposes) purposes.add(purpose);
 			// JSON.stringify of the stored request is the exact request text, and it validates.
 			expect(serializeFleetRequest(parseFleetRequest(JSON.stringify(vector.request)))).toBe(JSON.stringify(vector.request));
@@ -44,44 +63,56 @@ describe("fleet goldens — the file", () => {
 		expect(new Set(goldens.vectors.map((v) => v.request.id))).toEqual(
 			new Set(["mac:020000000001", "mac:020000000002", "mac:020000000001#1"]),
 		);
-		expect(goldens.vectors.some((v) => v.request.public_only)).toBe(true);
+		expect(goldens.vectors.filter((v) => v.request.public_only)).toHaveLength(1);
 	});
 });
 
 describe("fleet goldens — derivation", () => {
 	for (const vector of goldens.vectors) {
-		it(`${vector.seed} / ${vector.name}`, () => {
-			const request = parseFleetRequest(JSON.stringify(vector.request));
-			const { response, trace } = deriveFleet(masterFor(vector.seed), request);
-			expect(serializeFleetResponse(response)).toBe(JSON.stringify(vector.response));
+		it(`${vector.name}`, async () => {
+			const { response, trace } = await derive(vector);
+			expect(response).toBe(JSON.stringify(vector.response));
 			expect(trace).toEqual(vector.trace);
 		});
 	}
 
-	it("public_only responses carry NO value anywhere", () => {
-		for (const vector of goldens.vectors.filter((v) => v.request.public_only)) {
-			for (const value of Object.values(vector.response.values)) {
-				expect(Object.keys(value).sort()).toEqual(["app", "path", "public"]);
+	it("the index of every entry is what the unkeyed rule gives, and no two entries of one identifier share a path", async () => {
+		for (const vector of goldens.vectors) {
+			const { trace } = await derive(vector);
+			const entries = trace as Trace;
+			const paths = new Set<string>();
+			for (const purpose of vector.request.purposes) {
+				expect(entries[purpose].index).toBe(fleetIndex(purpose, vector.request.id));
+				expect(entries[purpose].path).toContain(`/${fleetIndex(purpose, vector.request.id)}'`);
+				paths.add(entries[purpose].path);
 			}
-			// and nothing secret-shaped from the matching full response appears
+			expect(paths.size).toBe(vector.request.purposes.length);
+		}
+	});
+
+	it("public_only responses carry NO value anywhere, and are the public halves of the full response", async () => {
+		for (const vector of goldens.vectors.filter((v) => v.request.public_only)) {
+			const publicResponse = JSON.parse((await derive(vector)).response) as { values: Record<string, Value> };
+			for (const value of Object.values(publicResponse.values)) expect(Object.keys(value).sort()).toEqual(["app", "path", "public"]);
+
 			const full = goldens.vectors.find(
-				(v) => v.seed === vector.seed && v.request.id === vector.request.id && !v.request.public_only && v.name === vector.name.replace("public-only", "all-purposes"),
-			);
-			expect(full).toBeDefined();
-			const publicText = JSON.stringify(vector.response);
-			for (const value of Object.values(full!.response.values)) {
-				expect(publicText).not.toContain(value.value);
+				(v) => v.request.id === vector.request.id && !v.request.public_only && v.name === vector.name.replace("public-only", "all-purposes"),
+			)!;
+			const fullResponse = JSON.parse((await derive(full)).response) as { values: Record<string, Value> };
+			for (const [purpose, value] of Object.entries(fullResponse.values)) {
+				expect(publicResponse.values[purpose].public).toBe(value.public);
+				expect(publicResponse.values[purpose].path).toBe(value.path);
+				expect(JSON.stringify(publicResponse)).not.toContain(value.value);
 			}
 		}
 	});
 });
 
 describe("fleet goldens — shape of every value", () => {
-	const full = goldens.vectors.find((v) => v.seed === "bip39-test-24" && v.name === "device-a-all-purposes")!;
-	const values = full.response.values as unknown as Record<
-		string,
-		{ app: number | null; path: string; value: string; public: string | null }
-	>;
+	const full = goldens.vectors.find((v) => v.name === "device-a-all-purposes")!;
+	// The JSON import types these as a union over the vectors; here every purpose is present.
+	const values = full.response.values as unknown as Record<string, Value>;
+	const trace = full.trace as unknown as Trace;
 
 	it("every purpose: app number and path are what the purpose table says, with the index of the trace", () => {
 		const expected: Record<string, [number | null, RegExp]> = {
@@ -94,11 +125,13 @@ describe("fleet goldens — shape of every value", () => {
 			age: [128169, /^m\/83696968'\/128169'\/32'\/\d+'$/],
 			nostr: [null, /^m\/44'\/1237'\/\d+'\/0\/0$/],
 		};
+		expect(Object.keys(values)).toEqual([...ALL_PURPOSES]);
 		for (const [purpose, [app, path]] of Object.entries(expected)) {
-			const value = values[purpose];
-			expect(value.app, purpose).toBe(app);
-			expect(value.path, purpose).toMatch(path);
-			expect(value.path, purpose).toContain(`/${(full.trace as Record<string, { index: number }>)[purpose].index}'`);
+			expect(values[purpose].app, purpose).toBe(app);
+			expect(values[purpose].path, purpose).toMatch(path);
+			expect(values[purpose].path, purpose).toContain(`/${trace[purpose].index}'`);
+			// Values come in request order, with exactly these keys.
+			expect(Object.keys(values[purpose]).sort(), purpose).toEqual(["app", "path", "public", "value"]);
 		}
 	});
 
@@ -116,26 +149,33 @@ describe("fleet goldens — shape of every value", () => {
 		expect(values.age.value).toMatch(/^AGE-SECRET-KEY-1[023456789ACDEFGHJKLMNPQRSTUVWXYZ]{58}$/);
 		expect(values.age.public).toMatch(/^age1[023456789acdefghjklmnpqrstuvwxyz]{58}$/);
 		// Purposes without a public half say so explicitly.
-		expect(values.root_pw.public).toBeNull();
-		expect(values["wifi:fleet"].public).toBeNull();
-		expect(values.provision_key.public).toBeNull();
-		expect(values.wg_psk.public).toBeNull();
+		for (const purpose of ["root_pw", "wifi:fleet", "provision_key", "wg_psk"]) expect(values[purpose].public).toBeNull();
 	});
 
 	it("the root password is the BIP-85 base64 alphabet and shell-safe", () => {
 		expect(values.root_pw.value).toMatch(BASE64_ALPHABET_RE);
 		for (const forbidden of FORBIDDEN_SHELL_CHARACTERS) expect(values.root_pw.value).not.toContain(forbidden);
+		// PWD BASE64 is what the trace says it is: base64 of the 64 bytes, first 20 characters.
+		expect(values.root_pw.value).toBe(Buffer.from(trace.root_pw.keyHex, "hex").toString("base64").slice(0, 20));
 	});
 
-	it("the WireGuard key is the clamped form of the entropy, the PSK and the provision key are the raw bytes", () => {
-		const trace = full.trace as unknown as Record<string, { entropyHex: string }>;
-		const raw = Buffer.from(trace.wg.entropyHex, "hex");
+	it("HEX purposes are the first 32 of the 64 bytes the source handed over", () => {
+		for (const purpose of ["wifi:fleet", "provision_key", "wg", "wg_psk", "ssh_hostkey", "age"]) {
+			expect(trace[purpose].keyHex, purpose).toMatch(/^[0-9a-f]{128}$/);
+		}
+		expect(values.provision_key.value).toBe(trace.provision_key.keyHex.slice(0, 64));
+		expect(values["wifi:fleet"].value).toBe(trace["wifi:fleet"].keyHex.slice(0, 64));
+		// The WireGuard key is the CLAMPED form of those 32 bytes; the PSK is the raw bytes.
+		const raw = Buffer.from(trace.wg.keyHex.slice(0, 64), "hex");
 		raw[0] &= 248;
 		raw[31] &= 127;
 		raw[31] |= 64;
 		expect(values.wg.value).toBe(raw.toString("base64"));
-		expect(values.wg_psk.value).toBe(Buffer.from(trace.wg_psk.entropyHex, "hex").toString("base64"));
-		expect(values.provision_key.value).toBe(trace.provision_key.entropyHex);
-		expect(values["wifi:fleet"].value).toBe(trace["wifi:fleet"].entropyHex);
+		expect(values.wg_psk.value).toBe(Buffer.from(trace.wg_psk.keyHex.slice(0, 64), "hex").toString("base64"));
+	});
+
+	it("the Nostr entry's trace is the 32-byte NIP-06 key, not BIP-85 entropy", () => {
+		expect(trace.nostr.app).toBeNull();
+		expect(trace.nostr.keyHex).toMatch(/^[0-9a-f]{64}$/);
 	});
 });

@@ -162,12 +162,16 @@ export function extractBip85Vectors(spec) {
 
 	if (!masterXprv) throw new Error("no master xprv found in the spec");
 	const appsSeen = [...new Set(vectors.map((v) => v.app))].sort((a, b) => a - b);
-	// RSA (828365) is registered but publishes no vectors; every other application does.
+	// 0 = the spec's own raw test cases; RSA (828365) is registered but
+	// publishes no vectors; every other application does.
 	const EXPECTED_APPS = [0, 2, 32, 39, 89101, 128002, 128169, 707764, 707785];
 	if (appsSeen.join(",") !== EXPECTED_APPS.join(",")) {
 		throw new Error(
-			`expected vectors for apps ${EXPECTED_APPS.join(",")}; saw ${appsSeen.join(",")} — the spec changed, review the application table`,
+			`expected vectors for apps ${EXPECTED_APPS.join(",")}; saw ${appsSeen.join(",")} — the spec changed, review the application table in src/bip85/applications.ts`,
 		);
+	}
+	if (vectors.length !== 15) {
+		throw new Error(`expected 15 vectors, found ${vectors.length} — the spec changed, review src/bip85/applications.ts`);
 	}
 	return { header, master_xprv: masterXprv, vectors };
 }
@@ -190,7 +194,7 @@ export function renderBip85VectorsJson({ header, master_xprv, vectors }, { commi
 			fields: {
 				master_xprv:
 					"The BIP-32 master root key every vector starts from (published test data, not a secret).",
-				app: "Application number: second segment of the path.",
+				app: "Application number: second segment of the path. 0 is NOT an application: it is the path of the spec's own raw test cases (Test cases 1-2 and the DRNG vector).",
 				params:
 					"Path segments after m/83696968'/{app}', in order; the last one is the index. Every segment is hardened.",
 				derived_key: "Private key k of the derived child, as the spec prints it.",

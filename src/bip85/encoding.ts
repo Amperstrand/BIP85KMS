@@ -1,7 +1,7 @@
 /**
  * Encodings used by the BIP-85 applications. Small, dependency-light, and
- * runtime-agnostic (no Node `Buffer`), so the same code runs in Node, in a
- * Cloudflare Worker and in the browser bundle.
+ * runtime-agnostic (no Node `Buffer`), so the same code runs wherever a
+ * seed source lives.
  */
 
 import { base58check, base64 as scureBase64 } from "@scure/base";

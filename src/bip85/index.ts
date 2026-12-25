@@ -8,14 +8,13 @@
  * Everything else under src/keys/ (X25519, Ed25519/OpenSSH, age) maps
  * BIP-85 entropy to a key TYPE; those byte mappings are this project's
  * convention and are documented in each adapter.
+ *
+ * Nothing in this directory tree imports a Node module: the core is
+ * runtime-agnostic, and it never reads a secret itself — it is handed a
+ * BIP-32 master key (see src/fleet/source.ts for the seed-source boundary).
  */
 
-export {
-	HDKey,
-	MnemonicError,
-	masterFromMnemonic,
-	normalizeMnemonic,
-} from "../master";
+export { HDKey, MnemonicError, masterFromMnemonic, normalizeMnemonic, SEED_WORD_COUNTS } from "../master";
 export {
 	BIP85_APPLICATIONS,
 	BIP85_MAX_INDEX,
@@ -28,7 +27,7 @@ export {
 	resolveBip85Path,
 } from "./applications";
 export type { Bip85Application, Bip85ErrorCode, Bip85ParamRule } from "./applications";
-export { BIP85_ENTROPY_BYTES, BIP85_HMAC_KEY, bip85Entropy } from "./entropy";
+export { BIP85_ENTROPY_BYTES, BIP85_HMAC_KEY, bip85Entropy, bip85SpecTestEntropy } from "./entropy";
 export type { Bip85Entropy } from "./entropy";
 export { Bip85Drng } from "./drng";
 export { BASE85_RFC1924_ALPHABET, base64Encode, base85Rfc1924Encode, bytesToHex } from "./encoding";
@@ -38,13 +37,11 @@ export {
 	BIP39_WORDLISTS,
 	deriveBip85Application,
 	deriveBip85Dice,
-	deriveBip85Drng,
 	deriveBip85Hex,
 	deriveBip85Mnemonic,
 	deriveBip85Nostr,
 	deriveBip85PasswordBase64,
 	deriveBip85PasswordBase85,
-	deriveBip85Raw,
 	deriveBip85Wif,
 	deriveBip85Xprv,
 } from "./derive";
@@ -56,7 +53,6 @@ export type {
 	Bip85Nostr,
 	Bip85PasswordBase64,
 	Bip85PasswordBase85,
-	Bip85RawEntropy,
 	Bip85Result,
 	Bip85Wif,
 	Bip85Xprv,

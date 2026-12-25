@@ -1,5 +1,5 @@
 /**
- * Reading the fleet seed from a file (Node only).
+ * The seed-file key source (Node only) — the ONE source implemented today.
  *
  * The mnemonic is protected by file permissions and nothing else, so the
  * rules are strict and every one of them fails closed:
@@ -7,19 +7,28 @@
  *   - a REGULAR file (no symlinks, directories, devices or FIFOs),
  *   - owned by the current uid,
  *   - mode exactly 0400,
- *   - at most 4 KiB.
+ *   - at most 4 KiB of UTF-8 text: a 12, 15, 18, 21 or 24-word English
+ *     BIP-39 mnemonic with a valid checksum.
  *
  * The checks run on the OPEN file descriptor (fstat), not on the path, so the
  * file cannot be swapped between the check and the read. `--allow-insecure-
  * seed-file` relaxes them for tests only and always prints a warning.
  *
- * The seed is never read from an environment variable by this code.
+ * The seed is never read from an environment variable by this code, and
+ * `fleet serve` / `fleet derive` take no mnemonic argument: the path is the
+ * only way in.
+ *
+ * This class is a KeySource (src/fleet/source.ts): it owns the master key,
+ * derivation only sees the two operations. A source backed by the
+ * Amperstrand signer project would implement the same interface next to it.
  */
 
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
+import { fleetMasterFromSeedText, isPublishedTestMnemonic } from "../mnemonic";
 import { FleetError } from "../scheme";
+import { MasterKeySource, type KeySource } from "../source";
 
-/** A 24-word mnemonic is under 300 bytes; anything bigger is not a seed file. */
+/** The longest seed file (24 words) is under 300 bytes; anything bigger is not a seed file. */
 export const MAX_SEED_FILE_BYTES = 4096;
 
 /** Required permission bits: owner read, nothing else. */
@@ -38,6 +47,15 @@ const defaultWarn = (message: string): void => {
 
 function modeString(mode: number): string {
 	return `0${(mode & 0o7777).toString(8)}`;
+}
+
+/** Paths are operator-supplied; keep them quotable in messages. */
+function describe(path: string): string {
+	return JSON.stringify(path);
+}
+
+function wordCountOf(text: string): number {
+	return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
 /**
@@ -71,19 +89,30 @@ export function readSeedFile(path: string, options: SeedFileOptions = {}): strin
 		fd = openSync(path, fsConstants.O_RDONLY | nofollow | nonblock);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code ?? "ERR";
-		const why = code === "ELOOP" ? "it is a symlink" : code === "ENOENT" ? "it does not exist" : `open failed (${code})`;
 		if (code === "ELOOP" && allowInsecure) {
 			warn(`warning: seed file ${describe(path)} is a symlink (allowed by --allow-insecure-seed-file)`);
 			fd = openSync(path, fsConstants.O_RDONLY | nonblock);
 		} else {
+			const why =
+				code === "ELOOP"
+					? "it is a symlink"
+					: code === "ENOENT"
+						? "it does not exist"
+						: code === "EACCES"
+							? "permission denied"
+							: `open failed (${code})`;
 			throw new FleetError("SEED_FILE_UNREADABLE", `cannot read seed file ${describe(path)}: ${why}`);
 		}
 	}
 
 	try {
 		const stat = fstatSync(fd);
+		// Never anything but a regular file, whatever the flag says: a device,
+		// a FIFO or a directory is not something to read a seed from.
+		if (!stat.isFile()) {
+			throw new FleetError("SEED_FILE_UNREADABLE", `seed file ${describe(path)} is not a regular file`);
+		}
 		const problems: string[] = [];
-		if (!stat.isFile()) problems.push("not a regular file");
 		if (uid !== undefined && stat.uid !== uid) problems.push(`owned by uid ${stat.uid}, not the current uid ${uid}`);
 		if ((stat.mode & 0o7777) !== REQUIRED_SEED_FILE_MODE) {
 			problems.push(`mode ${modeString(stat.mode)}, must be ${modeString(REQUIRED_SEED_FILE_MODE)}`);
@@ -98,9 +127,6 @@ export function readSeedFile(path: string, options: SeedFileOptions = {}): strin
 				);
 			}
 			warn(`warning: seed file ${describe(path)} is insecure (${problems.join("; ")}) — allowed by --allow-insecure-seed-file`);
-		}
-		if (!stat.isFile()) {
-			throw new FleetError("SEED_FILE_UNREADABLE", `seed file ${describe(path)} is not a regular file`);
 		}
 
 		const buffer = Buffer.alloc(MAX_SEED_FILE_BYTES + 1);
@@ -124,7 +150,48 @@ export function readSeedFile(path: string, options: SeedFileOptions = {}): strin
 	}
 }
 
-function describe(path: string): string {
-	// Paths are operator-supplied; keep them quotable in messages.
-	return JSON.stringify(path);
+/**
+ * A KeySource over a seed file. Opening it performs every check above and
+ * builds the master key once; the file is not read again.
+ */
+export class SeedFileSource implements KeySource {
+	readonly kind = "seed-file";
+	/** Word count of the mnemonic — not secret. */
+	readonly wordCount: number;
+	#inner: MasterKeySource | null;
+
+	constructor(path: string, options: SeedFileOptions = {}) {
+		const warn = options.warn ?? defaultWarn;
+		const text = readSeedFile(path, options);
+		if (isPublishedTestMnemonic(text)) {
+			warn(
+				"warning: the seed is a PUBLISHED BIP-39 test mnemonic — every value derived from it is public. Never use it for real devices.",
+			);
+		}
+		this.wordCount = wordCountOf(text);
+		this.#inner = new MasterKeySource(fleetMasterFromSeedText(text));
+	}
+
+	async bip85Entropy(app: number, params: readonly number[]): Promise<Uint8Array> {
+		return this.#require().bip85Entropy(app, params);
+	}
+
+	async nip06SecretKey(account: number): Promise<Uint8Array> {
+		return this.#require().nip06SecretKey(account);
+	}
+
+	close(): void {
+		this.#inner?.close();
+		this.#inner = null;
+	}
+
+	#require(): MasterKeySource {
+		if (!this.#inner) throw new FleetError("BAD_SOURCE", "the seed-file key source is closed");
+		return this.#inner;
+	}
+}
+
+/** Opens a seed-file key source; throws FleetError on any refusal. The caller must close() it. */
+export function openSeedFileSource(path: string, options: SeedFileOptions = {}): SeedFileSource {
+	return new SeedFileSource(path, options);
 }

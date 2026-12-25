@@ -25,8 +25,8 @@ import { base64Encode, base85Rfc1924Encode, bytesToHex, wifCompressed } from "./
 import { npubFromSecretKey, nsecFromSecretKey } from "../keys/nip19";
 import { assertValidSecretKey } from "../keys/secp256k1";
 
-export { BIP85_APPLICATIONS, Bip85Error, isRegisteredBip85Application } from "./applications";
-export { bip85Entropy, BIP85_ENTROPY_BYTES } from "./entropy";
+export { BIP85_APPLICATIONS, BIP85_MAX_INDEX, BIP85_PURPOSE, Bip85Error, isRegisteredBip85Application } from "./applications";
+export { BIP85_ENTROPY_BYTES, BIP85_HMAC_KEY, bip85Entropy, bip85SpecTestEntropy } from "./entropy";
 export { Bip85Drng } from "./drng";
 
 /** BIP-39 wordlists indexed by the BIP-85 language code (0..9). */
@@ -45,11 +45,6 @@ export const BIP39_WORDLISTS = [
 
 export type Bip39WordCount = 12 | 15 | 18 | 21 | 24;
 
-export interface Bip85RawEntropy extends Bip85Entropy {
-	readonly app: 0;
-	/** 64 bytes of entropy, lowercase hex. */
-	readonly hex: string;
-}
 export interface Bip85Wif extends Bip85Entropy {
 	readonly app: 2;
 	readonly wif: string;
@@ -85,7 +80,6 @@ export interface Bip85Nostr extends Bip85Entropy {
 }
 
 export type Bip85Result =
-	| Bip85RawEntropy
 	| Bip85Wif
 	| Bip85Xprv
 	| Bip85Mnemonic
@@ -94,18 +88,6 @@ export type Bip85Result =
 	| Bip85PasswordBase85
 	| Bip85Dice
 	| Bip85Nostr;
-
-// --- application 0: raw entropy of the spec's own test vectors ------------
-
-export function deriveBip85Raw(master: HDKey, index: number): Bip85RawEntropy {
-	const e = bip85Entropy(master, 0, [index]);
-	return { ...e, app: 0, hex: bytesToHex(e.entropy) };
-}
-
-/** BIP85-DRNG-SHAKE256 seeded with the entropy of an application-0 path. */
-export function deriveBip85Drng(master: HDKey, index: number): Bip85Drng {
-	return new Bip85Drng(bip85Entropy(master, 0, [index]).entropy);
-}
 
 // --- application 2': HD-Seed WIF -------------------------------------------
 
@@ -216,20 +198,19 @@ export function deriveBip85Nostr(master: HDKey, identity: number, accountIndex: 
 // --- table-driven entry point -----------------------------------------------
 
 /**
- * Derives the application `app` with hardened path `params`, table-driven.
- * Prefer the named functions above: they carry the parameter meaning in their
- * signatures. This entry point exists for callers that have an application
- * number (the test-vector runner, generic tooling).
+ * Derives the REGISTERED application `app` with hardened path `params`,
+ * table-driven. Prefer the named functions above: they carry the parameter
+ * meaning in their signatures. This entry point exists for callers that have
+ * an application number (the test-vector runner, generic tooling).
  *
- * @throws Bip85Error UNREGISTERED_APPLICATION for any number not in the spec,
- *   BAD_PARAMS for wrong parameter counts/ranges, NOT_IMPLEMENTED for RSA.
+ * @throws Bip85Error UNREGISTERED_APPLICATION for any number not in the spec
+ *   (including 0), BAD_PARAMS for wrong parameter counts/ranges,
+ *   NOT_IMPLEMENTED for RSA, NO_PRIVATE_KEY for a public-only key.
  */
 export function deriveBip85Application(master: HDKey, app: number, params: readonly number[]): Bip85Result {
 	// Validates registration and parameter ranges before any derivation.
 	resolveBip85Path(app, params);
 	switch (app) {
-		case 0:
-			return deriveBip85Raw(master, params[0]);
 		case 2:
 			return deriveBip85Wif(master, params[0]);
 		case 32:

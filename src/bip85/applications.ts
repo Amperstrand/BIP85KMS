@@ -2,9 +2,10 @@
  * BIP-85 application registry — the APPLICATION TABLE.
  *
  * Source of truth: the "Applications" section of BIP-85 "Deterministic Entropy
- * From BIP32 Keychains", version 2.1.1 (2026-12-05). An unmodified snapshot of
- * the spec is committed at test/vectors/bip-0085.mediawiki; its test vectors
- * are transcribed by scripts/extract-bip85-vectors.mjs into
+ * From BIP32 Keychains", version 2.1.1 (2026-12-05), at bitcoin/bips commit
+ * 8a959f1c18583398b56f5e727c26ce2d2619020e. An unmodified snapshot of the spec
+ * is committed at test/vectors/bip-0085.mediawiki; its test vectors are
+ * transcribed by scripts/extract-bip85-vectors.mjs into
  * test/vectors/bip-0085-test-vectors.json, and every one of them is enforced
  * against this code in test/node/bip85.vectors.test.ts.
  *
@@ -21,8 +22,12 @@
  * (identity + account_index). The table records each application exactly as
  * its own section defines it.
  *
- * Application numbers NOT in this table are rejected: the BIP only defines the
- * ones registered here, so any other number is a private invention, not BIP-85.
+ * Application numbers NOT in this table are rejected. That includes 0': the
+ * spec uses m/83696968'/0'/{index}' for its own raw test cases, but 0 is not
+ * listed under Applications (see bip85SpecTestEntropy in ./entropy.ts for the
+ * one place it is reachable), and the retired private numbers of the old
+ * implementation (the two-level m/83696968'/{index}', the "semantic" base
+ * 67797668').
  */
 
 /** BIP-85 purpose constant: the first, hardened segment of every BIP-85 path. */
@@ -36,7 +41,6 @@ export type Bip85ErrorCode =
 	| "BAD_PARAMS"
 	| "NOT_IMPLEMENTED"
 	| "NO_PRIVATE_KEY"
-	| "INVALID_SCALAR"
 	| "RESERVED_INDEX";
 
 export class Bip85Error extends Error {
@@ -68,6 +72,8 @@ export interface Bip85Application {
 	readonly pathFormat: string;
 	/** Hardened segments after the application number, in order. */
 	readonly params: readonly Bip85ParamRule[];
+	/** Extra optional hardened segments the spec allows after `params`. */
+	readonly optionalParams?: number;
 	/** Output encoding, as the spec defines it. */
 	readonly output: string;
 	/** False when the application is registered but this library does not implement it. */
@@ -86,21 +92,9 @@ const param = (name: string, min: number, max: number, oneOf?: readonly number[]
 
 /**
  * The registered applications, in the order the spec lists them.
- *
- * `0` is not under "Applications": it is the path the spec itself uses for its
- * raw-entropy and DRNG test vectors, registered here so those vectors can be
- * reproduced through the same public API as everything else.
+ * These numbers were read from the spec itself; never from a secondary source.
  */
 export const BIP85_APPLICATIONS: readonly Bip85Application[] = Object.freeze([
-	{
-		number: 0,
-		name: "BIP-85 raw entropy",
-		pathFormat: "m/83696968'/0'/{index}'",
-		params: [INDEX],
-		output: "64 bytes of entropy (no application encoding)",
-		implemented: true,
-		note: "Only defined by the spec's own test vectors (Test cases 1-2 and BIP85-DRNG); not listed under Applications.",
-	},
 	{
 		number: 39,
 		name: "BIP39",
@@ -149,13 +143,14 @@ export const BIP85_APPLICATIONS: readonly Bip85Application[] = Object.freeze([
 		params: [param("pwd_len", 10, 80), INDEX],
 		output: "RFC 1924 Base85 of all 64 bytes, sliced to pwd_len (10..80) characters",
 		implemented: true,
-		note: "The RFC 1924 alphabet contains backtick, $, |, {, } and ~ — not shell-safe.",
+		note: "The RFC 1924 alphabet contains backtick, $, |, {, } and ~ — not shell-safe. No fleet purpose uses this application.",
 	},
 	{
 		number: 828365,
 		name: "RSA / RSA-GPG",
 		pathFormat: "m/83696968'/828365'/{key_bits}'/{key_index}'[/{sub_key}']",
 		params: [param("key_bits", 1, BIP85_MAX_INDEX), param("key_index", 0, BIP85_MAX_INDEX)],
+		optionalParams: 1,
 		output: "RSA key generated from a BIP85-DRNG-SHAKE256 stream seeded with the entropy (GPG: sub_key 0' = encryption, 1' = authentication, 2' = signature)",
 		implemented: false,
 		note: "Registered, but the spec leaves the RSA key generation to the implementation and publishes no test vectors, so no interoperable output exists to implement.",
@@ -184,8 +179,10 @@ const BY_NUMBER: ReadonlyMap<number, Bip85Application> = new Map(
 	BIP85_APPLICATIONS.map((application) => [application.number, application] as const),
 );
 
-/** True when `number` is an application number registered in the BIP-85 spec. */
-export function isRegisteredBip85Application(number: number): boolean {
+const REGISTERED_LIST = BIP85_APPLICATIONS.map((a) => `${a.number} (${a.name})`).join(", ");
+
+/** True when `number` is an application number registered in the BIP-85 spec's Applications table. */
+export function isRegisteredBip85Application(number: unknown): boolean {
 	return typeof number === "number" && Number.isInteger(number) && BY_NUMBER.has(number);
 }
 
@@ -193,10 +190,13 @@ export function isRegisteredBip85Application(number: number): boolean {
 export function getBip85Application(number: number): Bip85Application {
 	const application = typeof number === "number" && Number.isInteger(number) ? BY_NUMBER.get(number) : undefined;
 	if (!application) {
-		const registered = BIP85_APPLICATIONS.map((a) => a.number).join(", ");
+		const why =
+			number === 0
+				? "0 is the path of the spec's own raw test cases (m/83696968'/0'/{index}'), not an application."
+				: "Any other number is a private invention, not BIP-85.";
 		throw new Bip85Error(
 			"UNREGISTERED_APPLICATION",
-			`BIP-85 application ${String(number)} is not registered in the spec. Registered application numbers: ${registered}.`,
+			`BIP-85 application ${String(number)} is not registered in the spec. ${why} Registered application numbers: ${REGISTERED_LIST}.`,
 		);
 	}
 	return application;
@@ -215,8 +215,7 @@ export function resolveBip85Path(app: number, params: readonly number[]): number
 	if (!Array.isArray(params)) {
 		throw new Bip85Error("BAD_PARAMS", `BIP-85 application ${app} (${application.name}): params must be an array of integers.`);
 	}
-	// RSA-GPG appends an optional hardened sub_key to the RSA path.
-	const maxParams = application.params.length + (app === 828365 ? 1 : 0);
+	const maxParams = application.params.length + (application.optionalParams ?? 0);
 	if (params.length < application.params.length || params.length > maxParams) {
 		throw new Bip85Error(
 			"BAD_PARAMS",
@@ -225,21 +224,18 @@ export function resolveBip85Path(app: number, params: readonly number[]): number
 	}
 	params.forEach((value, i) => {
 		const rule = application.params[i];
-		if (app === 128002 && i < 2 && value === 0) {
+		if (rule) {
 			// v2.1.1: "Identity index 0' and account index 0' are reserved for future
 			// key-management use ... Implementations should throw an error if a
 			// reserved index is provided as input."
-			throw new Bip85Error(
-				"RESERVED_INDEX",
-				`BIP-85 Nostr application: ${rule.name} 0' is reserved by the spec and must not be derived (use 1' or higher).`,
-			);
-		}
-		if (rule) {
-			if (!isNonNegativeInteger(value)) {
+			if (app === 128002 && i < 2 && value === 0) {
 				throw new Bip85Error(
-					"BAD_PARAMS",
-					`BIP-85 application ${app} (${application.name}): ${rule.name} must be a non-negative integer.`,
+					"RESERVED_INDEX",
+					`BIP-85 Nostr application: ${rule.name} 0' is reserved by the spec and must not be derived (use 1' or higher).`,
 				);
+			}
+			if (!isNonNegativeInteger(value)) {
+				throw new Bip85Error("BAD_PARAMS", `BIP-85 application ${app} (${application.name}): ${rule.name} must be a non-negative integer.`);
 			}
 			if (value < rule.min || value > rule.max || (rule.oneOf && !rule.oneOf.includes(value))) {
 				const range = rule.oneOf ? `one of ${rule.oneOf.join(", ")}` : `between ${rule.min} and ${rule.max}`;
@@ -250,7 +246,7 @@ export function resolveBip85Path(app: number, params: readonly number[]): number
 			}
 		} else if (!isNonNegativeInteger(value) || value > BIP85_MAX_INDEX) {
 			// The GPG sub_key: 0' (encryption), 1' (authentication), 2' (signature) in practice.
-			throw new Bip85Error("BAD_PARAMS", `BIP-85 application ${app} (RSA-GPG): sub_key must be between 0 and ${BIP85_MAX_INDEX}.`);
+			throw new Bip85Error("BAD_PARAMS", `BIP-85 application ${app} (${application.name}): sub_key must be between 0 and ${BIP85_MAX_INDEX}.`);
 		}
 	});
 	return [BIP85_PURPOSE, app, ...params];
@@ -263,7 +259,8 @@ export function hardenedPathString(segments: readonly number[]): string {
 
 /**
  * Parses a BIP-85 path string back into `{ app, params }`. Accepts only fully
- * hardened paths under m/83696968' — never a normal (unhardened) segment.
+ * hardened paths under m/83696968' — never a normal (unhardened) segment —
+ * and only for a REGISTERED application.
  */
 export function parseBip85Path(path: string): { app: number; params: number[] } {
 	// The purpose AND every following segment must carry the hardened marker.

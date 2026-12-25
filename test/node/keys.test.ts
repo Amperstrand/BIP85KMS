@@ -8,7 +8,8 @@
  *   age               age specification, X25519 recipient type
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bech32 } from "bech32";
@@ -21,6 +22,7 @@ import { npubFromXOnlyPublicKey, nsecFromSecretKey } from "../../src/keys/nip19"
 import { secp256k1SecretKeyIsValid } from "../../src/keys/secp256k1";
 import { clampX25519Scalar, x25519PublicKey } from "../../src/keys/x25519";
 import { masterFromMnemonic } from "../../src/master";
+import { NIP06_TEST_VECTOR_12, NIP06_TEST_VECTOR_24 } from "./helpers";
 
 // ssh-keygen exits non-zero on usage errors, so only a missing binary counts as absent.
 const sshKeygenError = spawnSync("ssh-keygen", ["-h"], { stdio: "ignore" }).error as NodeJS.ErrnoException | undefined;
@@ -29,31 +31,32 @@ const hasSshKeygen = sshKeygenError?.code !== "ENOENT";
 // ---------------------------------------------------------------------------
 // NIP-06 — official test vectors.
 //
-// Source: https://github.com/nostr-protocol/nips/blob/master/06.md at commit
-// 5491bd5c6311456964e1126d66d28b73d6f1781a (retrieved 2026-12-25). The
-// nostr-protocol/nips repository carries no LICENSE file; NIPs are published
-// for implementation use and these are their conformance vectors.
+// Source: test/vectors/nip-06.md, a snapshot of
+// https://github.com/nostr-protocol/nips/blob/master/06.md at commit
+// 5491bd5c6311456964e1126d66d28b73d6f1781a (retrieved 2026-12-25); provenance
+// in test/vectors/README.md.
 // ---------------------------------------------------------------------------
-const NIP06_VECTORS = [
-	{
-		mnemonic:
-			"leader monkey parrot ring guide accident before fence cannon height naive bean",
-		secretKey: "7f7ff03d123792d6ac594bfa67bf6d0c0ab55b6b1fdb6249303fe861f1ccba9a",
-		nsec: "nsec10allq0gjx7fddtzef0ax00mdps9t2kmtrldkyjfs8l5xruwvh2dq0lhhkp",
-		publicKey: "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917",
-		npub: "npub1zutzeysacnf9rru6zqwmxd54mud0k44tst6l70ja5mhv8jjumytsd2x7nu",
-	},
-	{
-		mnemonic:
-			"what bleak badge arrange retreat wolf trade produce cricket blur garlic valid proud rude strong choose busy staff weather area salt hollow arm fade",
-		secretKey: "c15d739894c81a2fcfd3a2df85a0d2c0dbc47a280d092799f144d73d7ae78add",
-		nsec: "nsec1c9wh8xy5eqdzln7n5t0ctgxjcrdug73gp5yj0x03gntn67h83twssdfhel",
-		publicKey: "d41b22899549e1f3d335a31002cfd382174006e166d3e658e3a5eecdb6463573",
-		npub: "npub16sdj9zv4f8sl85e45vgq9n7nsgt5qphpvmf7vk8r5hhvmdjxx4es8rq74h",
-	},
-];
+const NIP06_VECTORS = [NIP06_TEST_VECTOR_12, NIP06_TEST_VECTOR_24];
+const NIP06_SNAPSHOT_URL = new URL("../vectors/nip-06.md", import.meta.url);
+/** sha256 of the NIP-06 snapshot at the commit above. */
+const NIP06_SNAPSHOT_SHA256 = "a7d86f43c3723b7a67765e81910a2478007d4655024e2899a163a09e2c834b3a";
 
 describe("NIP-06: m/44'/1237'/<account>'/0/0 from the BIP-32 root key (official vectors)", () => {
+	it("the snapshot is pinned by sha256 and carries the two vectors asserted below", () => {
+		const snapshot = readFileSync(NIP06_SNAPSHOT_URL);
+		expect(createHash("sha256").update(snapshot).digest("hex")).toBe(NIP06_SNAPSHOT_SHA256);
+		const text = snapshot.toString("utf8");
+		for (const vector of NIP06_VECTORS) {
+			// The snapshot breaks each mnemonic line with a trailing backslash.
+			expect(text).toContain(`${vector.mnemonic}\\`);
+			expect(text).toContain(vector.secretKey);
+			expect(text).toContain(vector.nsec);
+			expect(text).toContain(vector.publicKey);
+			expect(text).toContain(vector.npub);
+		}
+		expect(text).toContain("`m/44'/1237'/<account>'/0/0`");
+	});
+
 	it.each(NIP06_VECTORS)("official NIP-06 test vector %#", (vector) => {
 		const master = masterFromMnemonic(vector.mnemonic);
 		const key = deriveNip06(master, 0);

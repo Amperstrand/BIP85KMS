@@ -15,8 +15,11 @@ import {
 	parseBip85Path,
 	resolveBip85Path,
 } from "../../src/bip85/applications";
+import { bip85Entropy, bip85SpecTestEntropy } from "../../src/bip85/entropy";
+import bip85Vectors from "../vectors/bip-0085-test-vectors.json";
+import { TEST_MNEMONIC_12 } from "./helpers";
 
-const master = masterFromMnemonic(Array(11).fill("abandon").concat("about").join(" "));
+const master = masterFromMnemonic(TEST_MNEMONIC_12);
 
 function errorOf(fn: () => unknown): Bip85Error {
 	try {
@@ -27,10 +30,11 @@ function errorOf(fn: () => unknown): Bip85Error {
 	throw new Error("expected a throw");
 }
 
+const REGISTERED = [39, 2, 32, 128169, 707764, 707785, 828365, 89101, 128002];
+
 describe("BIP-85 application table (transcribed from the spec, v2.1.1)", () => {
 	it("registers exactly the application numbers the spec registers, with their path formats", () => {
 		expect(BIP85_APPLICATIONS.map((a) => [a.number, a.pathFormat, a.implemented])).toEqual([
-			[0, "m/83696968'/0'/{index}'", true],
 			[39, "m/83696968'/39'/{language}'/{words}'/{index}'", true],
 			[2, "m/83696968'/2'/{index}'", true],
 			[32, "m/83696968'/32'/{index}'", true],
@@ -48,7 +52,10 @@ describe("BIP-85 application table (transcribed from the spec, v2.1.1)", () => {
 		}
 	});
 
-	it.each([1, 3, 31, 33, 40, 67780, 128168, 128170, 67797668, 83696968, 0x80000000, -1, 1.5, NaN])(
+	// 0 = the spec's own raw test cases (not an application); 128 = ASCII "hd";
+	// 67797668 = the retired private "semantic" base of the old implementation;
+	// 83696968 = the purpose itself; everything else simply is not in the spec.
+	it.each([0, 1, 3, 31, 33, 40, 128, 67780, 128168, 128170, 707763, 707786, 67797668, 83696968, 0x80000000, -1, 1.5, NaN])(
 		"rejects unregistered application number %s with a clear error",
 		(number) => {
 			expect(isRegisteredBip85Application(number)).toBe(false);
@@ -56,14 +63,25 @@ describe("BIP-85 application table (transcribed from the spec, v2.1.1)", () => {
 			expect(error).toBeInstanceOf(Bip85Error);
 			expect(error.code).toBe("UNREGISTERED_APPLICATION");
 			expect(error.message).toContain("not registered in the spec");
-			expect(error.message).toContain("128169");
+			expect(error.message).toContain("128169 (HEX)");
 		},
 	);
 
-	it("the old semantic base 67797668 and every other private app number are not BIP-85", () => {
+	it("names what 0 is, and that the old private numbers are not BIP-85", () => {
+		expect(errorOf(() => resolveBip85Path(0, [0])).message).toContain("not an application");
 		for (const number of [67797668, 707763, 707786]) {
-			expect(errorOf(() => resolveBip85Path(number, [0])).code).toBe("UNREGISTERED_APPLICATION");
+			const error = errorOf(() => resolveBip85Path(number, [0]));
+			expect(error.code).toBe("UNREGISTERED_APPLICATION");
+			expect(error.message).toContain("private invention, not BIP-85");
 		}
+	});
+
+	it("the registry equals the application numbers of the OFFICIAL VECTORS (minus the raw test cases) plus RSA", () => {
+		const published = [...new Set(bip85Vectors.vectors.map((v) => v.app))].filter((app) => app !== 0);
+		// RSA is registered in the spec but publishes no vectors.
+		expect([...BIP85_APPLICATIONS.map((a) => a.number)].sort((x, y) => x - y)).toEqual([...published, 828365].sort((x, y) => x - y));
+		// ...and the table lists them in the order the spec does.
+		expect(BIP85_APPLICATIONS.map((a) => a.number)).toEqual(REGISTERED);
 	});
 });
 
@@ -75,14 +93,17 @@ describe("hardened paths only, under m/83696968'", () => {
 	});
 
 	it("cannot express the two-level path m/83696968'/{index}' — every application needs its parameters", () => {
-		for (const app of [0, 2, 32, 39, 128169, 707764, 707785, 89101, 128002, 828365]) {
+		for (const app of REGISTERED) {
 			const error = errorOf(() => resolveBip85Path(app, []));
 			expect(error.code).toBe("BAD_PARAMS");
 			expect(error.message).toContain("takes");
 		}
-		for (const path of ["m/83696968'", "m/83696968'/128169'", "m/83696968'/0'"]) {
-			expect(() => parseBip85Path(path)).toThrow(Bip85Error);
+		for (const path of ["m/83696968'", "m/83696968'/128169'", "m/83696968'/0'", "m/83696968'/1'"]) {
+			expect(() => parseBip85Path(path), path).toThrow(Bip85Error);
 		}
+		// The legacy path is rejected by the public API in every form.
+		expect(errorOf(() => bip85Entropy(master, 0, [0])).code).toBe("UNREGISTERED_APPLICATION");
+		expect(errorOf(() => bip85Entropy(master, 1, [0])).code).toBe("UNREGISTERED_APPLICATION");
 	});
 
 	it.each([
@@ -95,6 +116,7 @@ describe("hardened paths only, under m/83696968'", () => {
 		"m/83696968'/128169'/32'/0''",
 		"m/83696968'/128169'/32'/0/h",
 		"m/83696968'/128169'/32'/4294967296'",
+		"m/83696968'/0'/0'", // the raw test-case path is not an application path
 	])("refuses path %s", (path) => {
 		expect(() => parseBip85Path(path)).toThrow(Bip85Error);
 	});
@@ -107,6 +129,16 @@ describe("hardened paths only, under m/83696968'", () => {
 		expect(errorOf(() => resolveBip85Path(39, [0, 12])).code).toBe("BAD_PARAMS");
 		expect(errorOf(() => resolveBip85Path(128169, [32, 0.5])).code).toBe("BAD_PARAMS");
 		expect(errorOf(() => resolveBip85Path(128169, [32, -1])).code).toBe("BAD_PARAMS");
+	});
+});
+
+describe("the spec's own raw test cases (m/83696968'/0'/{index}')", () => {
+	it("are reachable only through the dedicated function, never as an application", () => {
+		const e = bip85SpecTestEntropy(master, 0);
+		expect(e.path).toBe("m/83696968'/0'/0'");
+		expect(e.entropy).toHaveLength(64);
+		expect(errorOf(() => bip85SpecTestEntropy(master, -1)).code).toBe("BAD_PARAMS");
+		expect(errorOf(() => bip85SpecTestEntropy(master, 2 ** 31)).code).toBe("BAD_PARAMS");
 	});
 });
 
@@ -155,7 +187,7 @@ describe("parameter ranges exactly as the spec states them", () => {
 	});
 
 	it("every index is at most 2^31 - 1", () => {
-		bad(0, [BIP85_MAX_INDEX + 1]);
+		expect(errorOf(() => bip85SpecTestEntropy(master, BIP85_MAX_INDEX + 1)).code).toBe("BAD_PARAMS");
 		bad(2, [BIP85_MAX_INDEX + 1]);
 		bad(32, [BIP85_MAX_INDEX + 1]);
 		bad(707764, [20, BIP85_MAX_INDEX + 1]);
@@ -178,6 +210,7 @@ describe("RSA is registered but not implemented — a different error from 'unre
 		expect(resolveBip85Path(828365, [4096, 0])).toEqual([BIP85_PURPOSE, 828365, 4096, 0]);
 		// GPG sub keys append one more hardened segment.
 		expect(resolveBip85Path(828365, [4096, 0, 2])).toEqual([BIP85_PURPOSE, 828365, 4096, 0, 2]);
+		expect(errorOf(() => resolveBip85Path(828365, [4096, 0, 2, 3])).code).toBe("BAD_PARAMS");
 	});
 
 	it("derivation says NOT_IMPLEMENTED rather than pretending", () => {
