@@ -191,8 +191,9 @@ Exactly one **audit line** is written — never a value:
 
     bip85kms-fleet-audit v=1 ts=<UTC ISO-8601> key=<fingerprint|-> from=<addr:port|-> event=derive result=<ok|refused> [reason=<kebab>] [source=<kind>] [id=<id|->] [purposes=<csv|->] [public_only=<bool|->]
 
-* `key` comes from the file sshd names in `SSH_USER_AUTH`, which requires
-  `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
+* `key` is the `ssh-keygen -l` fingerprint of the key that authenticated,
+  computed from the key itself in the file sshd names in `SSH_USER_AUTH`. That
+  needs `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
 * `from` is the client address of `SSH_CONNECTION`.
 * Fields that would echo a refused request hold `-` unless the value passes
   its grammar on its own.

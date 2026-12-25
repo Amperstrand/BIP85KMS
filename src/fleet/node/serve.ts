@@ -71,7 +71,7 @@ const SOURCE_KIND_PATTERN = /^[a-z0-9_-]{1,32}$/;
 /** The auth-info file of a public-key login is a few lines; never read more. */
 const MAX_AUTH_INFO_BYTES = 4096;
 
-export type ServeErrorCode = "STDIN_UNAVAILABLE" | "STDIN_TIMEOUT" | "STDIN_ERROR" | "BAD_REQUEST" | "AUDIT_UNWRITABLE";
+export type ServeErrorCode = "STDIN_UNAVAILABLE" | "STDIN_TIMEOUT" | "STDIN_ERROR" | "BAD_REQUEST";
 
 export class ServeError extends Error {
 	readonly code: ServeErrorCode;
@@ -331,6 +331,8 @@ export async function serve(
 
 	let source: KeySource | null = null;
 	let sourceKind = "-";
+	/** True once the "ok" audit line is written: nothing may add a second one. */
+	let audited = false;
 	try {
 		if (!io.stdin || io.stdinIsTTY) {
 			return refused("stdin-unavailable", "stdin is a terminal or closed; pipe exactly one JSON request");
@@ -395,12 +397,20 @@ export async function serve(
 			["purposes", request.purposes.join(",")],
 			["public_only", String(request.publicOnly)],
 		]);
+		audited = true;
 		io.stdout.write(`${serializeFleetResponse(derivation.response)}\n`);
 		return { exitCode: 0, auditLine };
 	} catch (error) {
+		const what = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "error");
+		if (audited) {
+			// The request was served and audited; only the delivery failed
+			// (a closed pipe). One audit line, never a contradicting second one.
+			io.stderr.write(`bip85kms: error: cannot write the response (${oneLine(String(what))})\n`);
+			return { exitCode: 1, auditLine: "" };
+		}
 		// Anything unexpected: a generic line only (an exception message could
 		// carry anything), and still exactly one audit line.
-		return refused("internal", `unexpected ${error instanceof Error ? error.name : "error"}`, [["source", sourceKind]]);
+		return refused("internal", `unexpected ${oneLine(String(what))}`, [["source", sourceKind]]);
 	} finally {
 		try {
 			await source?.close();

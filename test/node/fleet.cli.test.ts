@@ -418,6 +418,32 @@ describe("fleet serve (forced-command mode)", () => {
 		expect(err()).toMatch(/insecure .*mode 0644/);
 	});
 
+	it("a response that cannot be delivered (closed stdout) never yields a second audit line", async () => {
+		const harness = makeIo(REQUEST);
+		let auditLines = 0;
+		const io = {
+			...harness.io,
+			stderr: {
+				write: (chunk: string): void => {
+					if (chunk.startsWith("bip85kms-fleet-audit")) auditLines += 1;
+					harness.io.stderr.write(chunk);
+				},
+			},
+			stdout: {
+				write: (): never => {
+					const error = new Error("write EPIPE") as NodeJS.ErrnoException;
+					error.code = "EPIPE";
+					throw error;
+				},
+			},
+		};
+		const result = await serve(openSeed(seed, io), io);
+		expect(result.exitCode).toBe(1);
+		expect(auditLines).toBe(1);
+		expect(harness.err()).toMatch(/result=ok /);
+		expect(harness.err()).toMatch(/cannot write the response \(EPIPE\)/);
+	});
+
 	it("closes the key source after the request, successful or not", async () => {
 		const inner = openSeedFileSource(seed, { warn: () => {} });
 		let closed = 0;
