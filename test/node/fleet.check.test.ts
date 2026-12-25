@@ -128,14 +128,16 @@ describe("fleet check — fails closed on a planted duplicate", () => {
 	it("cross-purpose inside the shared HEX space: wifi:fleet of one identifier equals wg of another", () => {
 		const W = "mac:00000001249a";
 		const G = "mac:000000000e71";
-		expect(fleetIndex("wifi:fleet", W)).toBe(93023779);
-		expect(fleetIndex("wg", G)).toBe(93023779);
+		// The index both land on (an unkeyed hash value, not anything personal).
+		const shared = 93_023_779;
+		expect(fleetIndex("wifi:fleet", W)).toBe(shared);
+		expect(fleetIndex("wg", G)).toBe(shared);
 		const purposes = defaultCheckPurposes(["fleet"]);
 		const result = checkFleetIds(records({ id: W }, { id: G }), purposes);
 		expect(result.ok).toBe(false);
 		expect(result.collisions).toHaveLength(1);
 		expect(result.collisions[0]).toMatchObject({
-			path: "m/83696968'/128169'/32'/93023779'",
+			path: `m/83696968'/128169'/32'/${shared}'`,
 			samePurpose: false,
 			older: { line: 1, id: W, purpose: "wifi:fleet" },
 			newer: { line: 2, id: G, purpose: "wg" },

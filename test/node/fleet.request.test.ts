@@ -147,19 +147,20 @@ describe("fields", () => {
 
 describe("error messages never echo request values", () => {
 	it("a secret-looking value in any field is not reflected", () => {
-		const secret = "zM4nG7qX SECRET-LOOKING 9f2b";
-		const withSecretKey: Record<string, unknown> = { ...VALID };
-		withSecretKey[secret] = secret;
+		// A made-up canary that must never come back to the caller.
+		const canary = ["zM4nG7qX", "CANARY-VALUE", "9f2b"].join(" ");
+		const withCanaryKey: Record<string, unknown> = { ...VALID };
+		withCanaryKey[canary] = canary;
 		const errors = [
-			refusal({ ...VALID, id: secret }),
-			refusal({ ...VALID, purposes: [secret] }),
-			refusal({ ...VALID, public_only: secret }),
-			refusal({ ...VALID, scheme: secret }),
-			refusal(withSecretKey),
+			refusal({ ...VALID, id: canary }),
+			refusal({ ...VALID, purposes: [canary] }),
+			refusal({ ...VALID, public_only: canary }),
+			refusal({ ...VALID, scheme: canary }),
+			refusal(withCanaryKey),
 		];
 		for (const error of errors) {
-			expect(error.message).not.toContain(secret);
-			expect(error.message).not.toContain("SECRET-LOOKING");
+			expect(error.message).not.toContain(canary);
+			expect(error.message).not.toContain("CANARY-VALUE");
 			expect(error.message).not.toContain("\n");
 		}
 	});
