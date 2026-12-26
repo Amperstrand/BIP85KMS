@@ -65,8 +65,8 @@
  *   - a target that is /dev/null would take the line and throw it away: it
  *     is refused as well (isDevNull()).
  *
- * When the audit line cannot be written, NOTHING is written to stdout, the
- * exit code is 1 and one line says so on the stream that still works — it is
+ * When the audit line cannot be written, NO response is written, the exit
+ * code is 1 and one line says so on the stream that still works — it is
  * handled like every other refusal: never a stack trace.
  *
  * The index and the path are public information (unkeyed), so they may appear
