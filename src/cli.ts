@@ -603,6 +603,20 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
 
 // Run only when executed directly (tests and the bundle both import main()).
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	const argv = process.argv.slice(2);
+	// A failed write to stdout (EPIPE, ENOSPC) is an ASYNC `error` event on the
+	// stream — an uncaught exception, i.e. a stack trace and exit 1 by crash.
+	// `fleet serve` handles its own delivery (serve.ts, deliver()); every
+	// other command gets one line and exit 1 from here.
+	if (!(argv[0] === "fleet" && argv[1] === "serve")) {
+		let reported = false;
+		process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+			if (reported) return;
+			reported = true;
+			process.stderr.write(`bip85kms: error: cannot write to stdout (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
+			process.exitCode = EXIT_FAILED;
+		});
+	}
 	const io: CliIo = {
 		stdin: process.stdin,
 		stdinIsTTY: Boolean(process.stdin.isTTY),
@@ -610,7 +624,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		stderr: process.stderr,
 		env: process.env,
 	};
-	main(process.argv.slice(2), io).then(
+	main(argv, io).then(
 		(code) => {
 			process.exitCode = code;
 			// Do not linger on a stdin that was never closed.

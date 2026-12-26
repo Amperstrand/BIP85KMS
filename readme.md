@@ -190,7 +190,12 @@ bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35Qwg
 * **sshd forwards a forced command's stderr to the client**, so an audit line
   on stderr is seen by the caller, not kept on the server. For a server-side
   trail, add `--audit-file PATH`: the line is appended there instead (created
-  `0600`), and if the file cannot be opened, serving is refused.
+  `0600`), and if the file cannot be opened — or already exists with a mode
+  that lets group or other read it (`chmod 0600` it) — serving is refused.
+* **The audit line is written before the response is released**, so a
+  release can never go unrecorded. If stdout then refuses the response
+  (the client's pipe closed, a full disk), that is one line on stderr and
+  exit `1` — never a stack trace, never a second audit line.
 
 ### `fleet check` — collision test over identifiers
 

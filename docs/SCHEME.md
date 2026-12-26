@@ -264,7 +264,15 @@ Exactly one **audit line** is written — never a value:
 the *client*. A deployment that needs a server-side audit trail passes
 `--audit-file PATH`: the line is appended there instead (one `write(2)` per
 line, `O_APPEND`, file created `0600`), and if the file cannot be opened,
-serving is refused — never unaudited.
+serving is refused — never unaudited. A file that already exists is not
+tightened: one that group or other can read is refused too (`chmod 0600`),
+because the trail lists every identifier and purpose requested.
+
+**The audit line comes before the response.** A release is recorded before it
+is attempted, so a crash can never leave one unrecorded. If stdout then
+refuses the response — EPIPE, ENOSPC, an asynchronous stream error — that is
+one line on stderr and exit `1`: never a stack trace, never a second audit
+line. `result=ok` therefore means *derived and released to the channel*.
 
 Threat model: whoever holds the client key can pull **any** identifier's
 secrets. Bind the key with `from=` where possible, keep the KMS host's other

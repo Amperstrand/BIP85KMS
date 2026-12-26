@@ -50,6 +50,12 @@
  * The index and the path are public information (unkeyed), so they may appear
  * in the response; a `value` is written to stdout only, never to the audit
  * line or stderr.
+ *
+ * The response is written AFTER its audit line, and a release is thereby
+ * recorded before it is attempted — a crash can never leave a release
+ * unrecorded. If stdout then refuses it (EPIPE, ENOSPC — an asynchronous
+ * stream error), that is ONE line on stderr and exit 1: never a stack trace,
+ * never a second audit line (see deliver()).
  */
 
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, writeSync } from "node:fs";
@@ -102,12 +108,24 @@ export interface ServeIo {
 	readonly stdin: Readable | null;
 	/** True when stdin is a terminal: refused, there are no interactive prompts. */
 	readonly stdinIsTTY: boolean;
-	readonly stdout: { write(chunk: string): unknown };
+	readonly stdout: ServeStdout;
 	readonly stderr: { write(chunk: string): unknown };
 	readonly env: Readonly<Record<string, string | undefined>>;
 	readonly now?: () => Date;
 	/** stdin timeout; defaults to DEFAULT_STDIN_TIMEOUT_MS. */
 	readonly timeoutMs?: number;
+}
+
+/**
+ * stdout as `serve` needs it. A plain `write(chunk)` sink fails by THROWING.
+ * A real stream — a pipe to sshd, a file on a full disk — does not: the
+ * failure (EPIPE, ENOSPC) arrives later, through the write callback AND as
+ * an `error` event on the stream. See deliver().
+ */
+export interface ServeStdout {
+	write(chunk: string, callback?: (error?: Error | null) => void): unknown;
+	once?(event: "error", listener: (error: Error) => void): unknown;
+	off?(event: "error", listener: (error: Error) => void): unknown;
 }
 
 export interface ServeOptions {
@@ -284,6 +302,12 @@ function safeRequestFields(raw: Uint8Array): { id: string; purposes: string; pub
  * atomic on a regular file, so concurrent sessions interleave whole lines.
  * Anything that is not a regular file is refused (a FIFO with no reader would
  * lose lines or block).
+ *
+ * So is a file that group or other can read. A missing file is created
+ * 0600, but a PRE-EXISTING one keeps whatever mode it has — and the trail
+ * lists every identifier and purpose requested, by key and address. It is
+ * not tightened behind the operator's back: that could break whatever else
+ * reads it. Fix it with `chmod 0600` and serve again.
  */
 function openAuditFile(path: string): number {
 	const fd = openSync(
@@ -292,13 +316,75 @@ function openAuditFile(path: string): number {
 		0o600,
 	);
 	try {
-		if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) throw new Error("not a regular file");
+		const mode = stat.mode & 0o777;
+		if ((mode & 0o077) !== 0) {
+			throw new Error(
+				`it is mode 0${mode.toString(8)}: group or other can read an inventory of what was requested — chmod 0600 it`,
+			);
+		}
 	} catch (error) {
 		closeSync(fd);
 		throw error;
 	}
 	// O_NONBLOCK was only for the open itself; the write side of a regular file ignores it.
 	return fd;
+}
+
+/**
+ * Writes the response to stdout and reports how the delivery ended: null
+ * once stdout took it, else the error. Never throws.
+ *
+ * The order is deliberate: the audit line is already written (the secret has
+ * been released as far as the KMS is concerned, and that is recorded BEFORE
+ * the release, so a crash can never leave a release unrecorded). A failed
+ * delivery therefore adds no second line; it is reported on stderr and by
+ * the exit code.
+ *
+ * A real stream reports a failed write (EPIPE, ENOSPC) asynchronously —
+ * through the write callback AND as an `error` event on the stream. Without
+ * a listener that event is an uncaught exception: a stack trace, by crash.
+ * So a listener is attached BEFORE the write. It is `once`, and on failure
+ * it stays until the event has been emitted — the callback runs first and
+ * the event on a later tick — because removing it in the callback would let
+ * the event escape.
+ */
+function deliver(stdout: ServeStdout, chunk: string): Promise<Error | null> {
+	return new Promise((resolve) => {
+		if (typeof stdout.once !== "function") {
+			// A plain sink: it fails synchronously, or not at all.
+			try {
+				stdout.write(chunk);
+				resolve(null);
+			} catch (error) {
+				resolve(error as Error);
+			}
+			return;
+		}
+		let settled = false;
+		const finish = (error: Error | null): void => {
+			if (settled) return;
+			settled = true;
+			resolve(error);
+		};
+		const onError = (error: Error): void => finish(error);
+		stdout.once("error", onError);
+		try {
+			stdout.write(chunk, (error?: Error | null) => {
+				if (error) {
+					finish(error); // the `error` event is still coming: the listener stays
+					return;
+				}
+				stdout.off?.("error", onError);
+				finish(null);
+			});
+		} catch (error) {
+			// Thrown synchronously: no callback and no event will follow.
+			stdout.off?.("error", onError);
+			finish(error as Error);
+		}
+	});
 }
 
 /**
@@ -355,6 +441,17 @@ export async function serve(
 	): ServeResult => {
 		audit([["event", "derive"], ["result", "refused"], ["reason", reason], ...extra]);
 		io.stderr.write(`bip85kms: error: ${oneLine(message)}\n`);
+		return { exitCode: 1, auditLine: "" };
+	};
+	/**
+	 * The request was served and audited; only the DELIVERY failed (a closed
+	 * pipe, a full disk). One audit line — never a contradicting second one —
+	 * a one-line message, exit 1, and never a stack trace: the error's code
+	 * is all that is printed.
+	 */
+	const undelivered = (error: unknown): ServeResult => {
+		const what = (error as NodeJS.ErrnoException | null)?.code ?? (error instanceof Error ? error.name : "error");
+		io.stderr.write(`bip85kms: error: cannot write the response (${oneLine(String(what))})\n`);
 		return { exitCode: 1, auditLine: "" };
 	};
 
@@ -442,18 +539,15 @@ export async function serve(
 			["public_only", String(request.publicOnly)],
 		]);
 		audited = true;
-		io.stdout.write(`${serializeFleetResponse(derivation.response)}\n`);
-		return { exitCode: 0, auditLine };
+		// The audit line is written; the response goes out last, and its
+		// delivery is awaited: a real stdout fails asynchronously.
+		const delivery = await deliver(io.stdout, `${serializeFleetResponse(derivation.response)}\n`);
+		return delivery === null ? { exitCode: 0, auditLine } : undelivered(delivery);
 	} catch (error) {
-		const what = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "error");
-		if (audited) {
-			// The request was served and audited; only the delivery failed
-			// (a closed pipe). One audit line, never a contradicting second one.
-			io.stderr.write(`bip85kms: error: cannot write the response (${oneLine(String(what))})\n`);
-			return { exitCode: 1, auditLine: "" };
-		}
+		if (audited) return undelivered(error);
 		// Anything unexpected: a generic line only (an exception message could
 		// carry anything), and still exactly one audit line.
+		const what = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "error");
 		return refused("internal", `unexpected ${oneLine(String(what))}`, [["source", sourceKind]]);
 	} finally {
 		try {
