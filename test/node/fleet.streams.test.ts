@@ -8,7 +8,14 @@
  * write to stderr is awaited like the write of the response is; with it the
  * audit file is opened before the request is read and its write must take
  * every byte. A target that is /dev/null would throw the line away, and is
- * refused as well. None of it is ever a stack trace.
+ * refused as well — like every other character device that is not a terminal
+ * (`2>/dev/zero` takes the line and keeps nothing, without an error). None of
+ * it is ever a stack trace.
+ *
+ * A line the audit file could not take in full stays in it as a fragment: the
+ * record of a release that was refused. It is left in place, and the next
+ * line gets a line of its own: the fragment's missing line end is written
+ * before it.
  *
  * The seed that emits no warning is the BIP-85 spec's own 12-word BIP-39
  * vector: published, so every value is public, and not one of the mnemonics
@@ -20,15 +27,15 @@
  * invocation reports it itself (`fleet serve` — decided from the parsed
  * arguments), and that a report never lands in a data stream.
  */
-import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import bip85Vectors from "../vectors/bip-0085-test-vectors.json";
 import { handlesOwnStreams, watchStreams } from "../../src/cli";
-import { isDevNull, serve, type ServeIo } from "../../src/fleet/node/serve";
+import { isDevNull, nonTerminalCharacterDevice, serve, type ServeIo, type ServeResult } from "../../src/fleet/node/serve";
 import { openSeedFileSource } from "../../src/fleet/node/seed-file-source";
 import type { KeySource } from "../../src/fleet/source";
 import { TEST_MNEMONIC_12 } from "./helpers";
@@ -257,6 +264,71 @@ describe("fleet serve: an audit target that is /dev/null would throw the line aw
 	});
 });
 
+describe("fleet serve: an audit target that is any other character device would not keep the line either", () => {
+	/** The one line that says stderr is a character device that is not a terminal — on stdout: it cannot be said on stderr. */
+	const DEVICE_REFUSAL = (device: string): string =>
+		`bip85kms: error: stderr is a character device (${device}), so the audit line would not be kept; refusing to serve unaudited — pass --audit-file <path>\n`;
+
+	it.skipIf(!existsSync("/dev/full"))(
+		"nonTerminalCharacterDevice: /dev/zero and /dev/full are named by the path they were opened by (and so is /dev/null, which isDevNull names more precisely); a regular file and a closed number are none",
+		() => {
+			for (const path of ["/dev/zero", "/dev/full", "/dev/null"]) {
+				const fd = openSync(path, "w");
+				try {
+					expect(nonTerminalCharacterDevice(fd), path).toBe(path);
+					expect(isDevNull(fd), path).toBe(path === "/dev/null");
+				} finally {
+					closeSync(fd);
+				}
+			}
+			const file = openSync(tmpFile("plain", "a trail, kept\n"), "r");
+			try {
+				expect(nonTerminalCharacterDevice(file)).toBeNull();
+			} finally {
+				closeSync(file);
+			}
+			expect(nonTerminalCharacterDevice(file)).toBeNull();
+		},
+	);
+
+	it.each([
+		["/dev/zero", ""],
+		["/dev/full", ""],
+		["1:5", " — a descriptor whose path the kernel no longer names: its device numbers"],
+	])("stderr is a character device that is not a terminal (%s%s): refused before the seed is read and before the request is — one line on STDOUT names --audit-file", async (device, said) => {
+		let opened = false;
+		const { io, out, err } = makeIo(REQUEST);
+		const result = await serve(
+			() => {
+				opened = true;
+				return openSeedFileSource(quiet, { warn: () => {} });
+			},
+			{ ...io, stderrCharacterDevice: device },
+		);
+		expect(result.exitCode).toBe(1);
+		expect(result.auditLine).toBe("");
+		expect(opened).toBe(false);
+		expect(out()).toBe(DEVICE_REFUSAL(device));
+		expect(err()).toBe(""); // nothing is written to a stream that would not keep it
+	});
+
+	it("/dev/null keeps its own message: it is checked first, whatever else the descriptor is", async () => {
+		const { io, out } = makeIo(REQUEST);
+		const result = await serve(openSeed(quiet, io), { ...io, stderrIsDevNull: true, stderrCharacterDevice: "/dev/null" });
+		expect(result.exitCode).toBe(1);
+		expect(out()).toBe("bip85kms: error: stderr is /dev/null, so the audit line would be discarded; refusing to serve unaudited — pass --audit-file <path>\n");
+	});
+
+	it("with --audit-file a stderr on any such device is fine: the file is the audit target", async () => {
+		const audit = tmpFile("audit.log", "", 0o600);
+		const { io, out } = makeIo(REQUEST);
+		const result = await serve(openSeed(quiet, io), { ...io, stderrCharacterDevice: "/dev/zero" }, { auditFile: audit });
+		expect(result.exitCode).toBe(0);
+		expect(out()).toMatch(RESPONSE_LINE);
+		expect(readFileSync(audit, "utf8")).toBe(`${result.auditLine}\n`);
+	});
+});
+
 describe("fleet serve, the audit line in --audit-file: the file must take all of it", () => {
 	it("control: the same seed and request — one response, the audit line in the file and nowhere else, exit 0", async () => {
 		const audit = tmpFile("audit.log", "previous line\n");
@@ -352,6 +424,109 @@ describe("fleet serve, the audit line in --audit-file: the file must take all of
 		expect(served.exitCode).toBe(0);
 		expect(readFileSync(audit, "utf8")).toBe(`${warned.auditLine}\n${served.auditLine}\n`);
 	});
+});
+
+describe("fleet serve, the audit file after a SHORT write: the next line starts at a line of its own", () => {
+	/** What a short write leaves in the file: the first 20 bytes of a line, and no line end. */
+	const TRUNCATED = "bip85kms-fleet-audit";
+	/** The one line that says the audit file could not take what was written to it. */
+	const NO_AUDIT_IN_FILE = (audit: string, what: string): string =>
+		`bip85kms: error: cannot write the audit line to ${JSON.stringify(audit)} (${what}); refusing to serve unaudited\n`;
+	/** serve() with a given writer for the audit descriptor, a request that never arrives, and a stdin that tells when it was read. */
+	async function serveWithoutRequest(
+		audit: string,
+		writeAudit: NonNullable<ServeIo["writeAudit"]>,
+	): Promise<{ result: ServeResult; out: () => string; err: () => string; touched: boolean }> {
+		let touched = false;
+		const { io, out, err } = makeIo(null);
+		const guarded = { ...io, writeAudit, stdin: new Readable({ read: () => void (touched = true) }), timeoutMs: 300 };
+		return { result: await serve(openSeed(quiet, guarded), guarded, { auditFile: audit }), out, err, touched };
+	}
+
+	it("a file whose last line has no line end: the line end is written FIRST — the truncated line stays where it is, and the audit line is a line of its own", async () => {
+		const audit = tmpFile("audit.log", TRUNCATED);
+		const { io, out, err } = makeIo(REQUEST);
+		const writes: string[] = [];
+		const result = await serve(openSeed(quiet, io), { ...io, writeAudit: (fd, chunk) => (writes.push(chunk), writeSync(fd, chunk)) }, { auditFile: audit });
+		expect(result.exitCode).toBe(0);
+		expect(out()).toMatch(RESPONSE_LINE);
+		expect(err()).toBe("");
+		expect(writes).toEqual(["\n", `${result.auditLine}\n`]);
+		expect(result.auditLine).toMatch(AUDIT_OK);
+		// Line by line: the fragment — kept, it is the record of a release that was refused —, then this request's line.
+		expect(readFileSync(audit, "utf8").split("\n")).toEqual([TRUNCATED, result.auditLine, ""]);
+	});
+
+	it.each([
+		["an empty file", ""],
+		["a file whose last line is complete", "previous line\n"],
+	])("control, %s: no line end is added — the one write is the audit line, and the file holds it as its own last line", async (_, content) => {
+		const audit = tmpFile("audit.log", content);
+		const { io, out } = makeIo(REQUEST);
+		const writes: string[] = [];
+		const result = await serve(openSeed(quiet, io), { ...io, writeAudit: (fd, chunk) => (writes.push(chunk), writeSync(fd, chunk)) }, { auditFile: audit });
+		expect(result.exitCode).toBe(0);
+		expect(writes).toEqual([`${result.auditLine}\n`]);
+		expect(readFileSync(audit, "utf8")).toBe(`${content}${result.auditLine}\n`);
+	});
+
+	it("the line end is an audit write like any other: one that takes only part of it is no line end — no response", async () => {
+		const audit = tmpFile("audit.log", TRUNCATED);
+		const { io, out, err } = makeIo(REQUEST);
+		const writes: string[] = [];
+		const result = await serve(openSeed(quiet, io), { ...io, writeAudit: (fd, chunk) => (writes.push(chunk), writeSync(fd, chunk.slice(0, 0))) }, { auditFile: audit });
+		expect(result.exitCode).toBe(1);
+		expect(result.auditLine).toBe("");
+		expect(out()).toBe("");
+		expect(writes).toEqual(["\n"]);
+		expect(err()).toBe(NO_AUDIT_IN_FILE(audit, "short write: 0 of 1 bytes"));
+		expect(readFileSync(audit, "utf8")).toBe(TRUNCATED);
+	});
+
+	it("when the line end cannot be written (a read-only descriptor, EBADF): no response, exit 1, one line on stderr — the request is never read, the file is untouched", async () => {
+		const audit = tmpFile("audit.log", TRUNCATED);
+		const readOnly = openSync(audit, "r");
+		try {
+			const { result, out, err, touched } = await serveWithoutRequest(audit, (fd, chunk) => writeSync(readOnly, chunk));
+			expect(result.exitCode).toBe(1);
+			expect(result.auditLine).toBe("");
+			expect(touched).toBe(false);
+			expect(out()).toBe("");
+			expect(err()).toBe(NO_AUDIT_IN_FILE(audit, "EBADF"));
+			expect(readFileSync(audit, "utf8")).toBe(TRUNCATED);
+		} finally {
+			closeSync(readOnly);
+		}
+	});
+
+	const devFull = existsSync("/dev/full") ? openSync("/dev/full", "w") : null;
+	afterAll(() => {
+		if (devFull !== null) closeSync(devFull);
+	});
+
+	it.skipIf(devFull === null)("the same on a full disk (ENOSPC — the state a short write leaves the disk in): no response, exit 1, one line on stderr", async () => {
+		const audit = tmpFile("audit.log", TRUNCATED);
+		const { result, out, err, touched } = await serveWithoutRequest(audit, (_fd, chunk) => writeSync(devFull as number, chunk));
+		expect(result.exitCode).toBe(1);
+		expect(result.auditLine).toBe("");
+		expect(touched).toBe(false);
+		expect(out()).toBe("");
+		expect(err()).toBe(NO_AUDIT_IN_FILE(audit, "ENOSPC"));
+		expect(readFileSync(audit, "utf8")).toBe(TRUNCATED);
+	});
+
+	it.skipIf(process.getuid?.() === 0)(
+		"a file this account cannot read back (mode 0200): whether its last line is finished cannot be seen — served as before, and no line end is written blind",
+		async () => {
+			const audit = tmpFile("audit.log", TRUNCATED, 0o200);
+			const { io, out } = makeIo(REQUEST);
+			const writes: string[] = [];
+			const result = await serve(openSeed(quiet, io), { ...io, writeAudit: (fd, chunk) => (writes.push(chunk), writeSync(fd, chunk)) }, { auditFile: audit });
+			expect(result.exitCode).toBe(0);
+			expect(out()).toMatch(RESPONSE_LINE);
+			expect(writes).toEqual([`${result.auditLine}\n`]);
+		},
+	);
 });
 
 // --- the CLI's own stream handling, in process --------------------------------
@@ -452,44 +627,112 @@ const REPO = join(import.meta.dirname, "..", "..");
 const TSX = join(REPO, "node_modules", ".bin", "tsx");
 const CLI = join(REPO, "src", "cli.ts");
 
-/**
- * `fleet serve` as a real process, with stderr in a given state:
- *   dead    the read end of its stderr pipe is closed on this side BEFORE the child writes — a client that is gone
- *   devnull descriptor 2 is /dev/null (`2>/dev/null`)
- *   closed descriptor 2 is closed at exec (`2>&-`); Node re-opens it — on /dev/null
- * NODE_OPTIONS makes Node write a diagnostic report into `reports` if the
- * child dies of an uncaught exception: with stderr dead, that file is the
- * only place a crash shows.
- */
-async function runServe(
-	args: readonly string[],
-	{ stdin, stderr, cwd = REPO }: { stdin: string | "held-open"; stderr: "pipe" | "dead" | "devnull" | "closed"; cwd?: string },
-): Promise<{ status: number | null; stdout: string; stderr: string; crashed: boolean }> {
-	const reports = tmpPath("reports");
-	mkdirSync(reports);
-	const env = { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() };
-	const devNull = stderr === "devnull" ? openSync("/dev/null", "w") : null;
-	const command = [CLI, "fleet", "serve", ...args];
-	const child =
-		stderr === "closed"
-			? spawn("sh", ["-c", 'exec "$0" "$@" 2>&-', TSX, ...command], { cwd, stdio: ["pipe", "pipe", "pipe"], env })
-			: spawn(TSX, command, { cwd, stdio: ["pipe", "pipe", devNull ?? "pipe"], env });
-	devNull !== null && closeSync(devNull);
+/** What a run of the real `fleet serve` came to. */
+interface Run {
+	status: number | null;
+	stdout: string;
+	/** What stderr saw: the pipe's text, the file's, or — for a terminal — what the terminal showed. */
+	stderr: string;
+	crashed: boolean;
+}
+
+/** stderr as `runServe` can set it. */
+type StderrState = "pipe" | "dead" | "devnull" | "closed" | "zero" | "full" | "file" | "pty";
+
+/** The character devices a stderr state names; each is passed to the child as an open descriptor. */
+const STDERR_DEVICES = { devnull: "/dev/null", zero: "/dev/zero", full: "/dev/full" } as const;
+
+/** `script` (util-linux) allocates a pseudo-terminal for a command: the terminal case below needs it. */
+const hasScript = spawnSync("script", ["-q", "-e", "-c", "true", "/dev/null"], { stdio: "ignore" }).status === 0;
+
+/** One word for `sh -c`, whatever it holds. */
+const shellWord = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
+
+/** The environment of a spawned serve: a diagnostic report goes to `reports` if the child dies of an uncaught exception. */
+function reportEnv(reports: string): NodeJS.ProcessEnv {
+	return { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() };
+}
+
+/** Collects a child's output until it is gone. */
+function collect(child: ChildProcess): Promise<{ status: number | null; stdout: string; stderr: string }> {
 	let stdout = "";
-	let stderrText = "";
+	let stderr = "";
 	child.stdout?.setEncoding("utf8");
 	child.stdout?.on("data", (chunk: string) => {
 		stdout += chunk;
 	});
 	child.stderr?.setEncoding("utf8");
 	child.stderr?.on("data", (chunk: string) => {
-		stderrText += chunk;
+		stderr += chunk;
 	});
+	return new Promise((resolve) => child.on("close", (status) => resolve({ status, stdout, stderr })));
+}
+
+/**
+ * `fleet serve` as a real process, with stderr in a given state:
+ *   dead    the read end of its stderr pipe is closed on this side BEFORE the child writes — a client that is gone
+ *   devnull descriptor 2 is /dev/null (`2>/dev/null`)
+ *   closed  descriptor 2 is closed at exec (`2>&-`); Node re-opens it — on /dev/null
+ *   zero    descriptor 2 is /dev/zero (`2>/dev/zero`): a character device that is not a terminal
+ *   full    descriptor 2 is /dev/full (`2>/dev/full`): the same, and every write to it fails
+ *   file    descriptor 2 is a regular file: a kept trail
+ *   pty     descriptor 2 is a pseudo-terminal (runServeOnPty): a line someone watches
+ *
+ * With stderr dead, or on a device that keeps nothing, NODE_OPTIONS makes
+ * Node write a diagnostic report into `reports` if the child dies of an
+ * uncaught exception: that file is then the only place a crash shows.
+ */
+async function runServe(
+	args: readonly string[],
+	{ stdin, stderr, cwd = REPO }: { stdin: string | "held-open"; stderr: StderrState; cwd?: string },
+): Promise<Run> {
+	if (stderr === "pty") {
+		if (stdin === "held-open") throw new Error("a pseudo-terminal takes its input from a file here: give the request");
+		return runServeOnPty(args, stdin, cwd);
+	}
+	const reports = tmpPath("reports");
+	mkdirSync(reports);
+	const env = reportEnv(reports);
+	// A character device is passed as an open descriptor; a file keeps what is written to it.
+	const device = Object.hasOwn(STDERR_DEVICES, stderr) ? STDERR_DEVICES[stderr as keyof typeof STDERR_DEVICES] : undefined;
+	const log = stderr === "file" ? tmpPath("stderr.log") : null;
+	const target = device !== undefined ? openSync(device, "w") : log !== null ? openSync(log, "w") : null;
+	const command = [CLI, "fleet", "serve", ...args];
+	const child =
+		stderr === "closed"
+			? spawn("sh", ["-c", 'exec "$0" "$@" 2>&-', TSX, ...command], { cwd, stdio: ["pipe", "pipe", "pipe"], env })
+			: spawn(TSX, command, { cwd, stdio: ["pipe", "pipe", target ?? "pipe"], env });
+	if (target !== null) closeSync(target);
 	if (stderr === "dead") child.stderr?.destroy();
 	// "held-open": the request never arrives and stdin never ends — a serve that waited for it would hit its timeout.
 	if (stdin !== "held-open") child.stdin?.end(stdin);
-	const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
-	return { status, stdout, stderr: stderrText, crashed: readdirSync(reports).length > 0 };
+	const run = await collect(child);
+	return { ...run, stderr: log !== null ? readFileSync(log, "utf8") : run.stderr, crashed: readdirSync(reports).length > 0 };
+}
+
+/**
+ * `fleet serve` with stderr on a pseudo-terminal — what an operator who
+ * watches the KMS has. `script` allocates one and runs the command on it;
+ * the command's stdin and stdout are files, so the response and what the
+ * terminal showed are read separately. A terminal ends its lines with CRLF.
+ */
+async function runServeOnPty(args: readonly string[], request: string, cwd: string): Promise<Run> {
+	const reports = tmpPath("reports");
+	mkdirSync(reports);
+	const input = tmpPath("request.json");
+	const output = tmpPath("response");
+	writeFileSync(input, request);
+	writeFileSync(output, "");
+	const script = tmpPath("serve.sh");
+	writeFileSync(script, `#!/bin/sh\nexec "$1" "$2" "$3" fleet serve ${args.map(shellWord).join(" ")} < ${shellWord(input)} > ${shellWord(output)}\n`);
+	const child = spawn(
+		"script",
+		["-q", "-e", "-c", ["sh", script, process.execPath, TSX, CLI].map(shellWord).join(" "), "/dev/null"],
+		{ cwd, stdio: ["ignore", "pipe", "pipe"], env: reportEnv(reports) },
+	);
+	const run = await collect(child);
+	// What the terminal showed (script's stdout) is the child's stderr; the child's stdout is the file.
+	return { status: run.status, stdout: readFileSync(output, "utf8"), stderr: run.stdout, crashed: readdirSync(reports).length > 0 };
 }
 
 describe("fleet serve end to end (spawned through tsx: a real stderr, a real exit code)", () => {
@@ -517,6 +760,57 @@ describe("fleet serve end to end (spawned through tsx: a real stderr, a real exi
 		expect(run.status).toBe(1);
 		expect(run.stdout).toBe("");
 		expect(run.stderr).toBe('bip85kms: error: --audit-file "/dev/null" is /dev/null: the audit line would be discarded; refusing to serve unaudited\n');
+	});
+
+	/** The one line that says stderr is a character device that is not a terminal. */
+	const deviceRefusal = (device: string): string =>
+		`bip85kms: error: stderr is a character device (${device}), so the audit line would not be kept; refusing to serve unaudited — pass --audit-file <path>\n`;
+
+	it("stderr is /dev/zero (`2>/dev/zero`: it takes the line and keeps nothing, without an error): refused before the request is read — nothing is served, one line on stdout names --audit-file, exit 1", async () => {
+		const run = await runServe(["--seed-file", quiet], { stdin: "held-open", stderr: "zero" });
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe(deviceRefusal("/dev/zero"));
+		expect(run.stdout).not.toMatch(RESPONSE_LINE);
+	});
+
+	it.skipIf(!existsSync("/dev/full"))(
+		"stderr is /dev/full (`2>/dev/full`: a write there fails anyway — the device is refused FIRST, before the seed and the request): nothing is served, one line on stdout names --audit-file, exit 1",
+		async () => {
+			const run = await runServe(["--seed-file", quiet], { stdin: "held-open", stderr: "full" });
+			expect(run.crashed).toBe(false);
+			expect(run.status).toBe(1);
+			expect(run.stdout).toBe(deviceRefusal("/dev/full"));
+			expect(run.stdout).not.toMatch(RESPONSE_LINE);
+		},
+	);
+
+	it.each([
+		["a pipe", "pipe"],
+		["a regular file", "file"],
+	] as const)("stderr on %s keeps the line: served — exit 0, one response, and one audit line there, nothing else", async (_, stderr) => {
+		const run = await runServe(["--seed-file", quiet], { stdin: REQUEST, stderr });
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(0);
+		expect(run.stdout).toMatch(RESPONSE_LINE);
+		expect(run.stderr.trimEnd().split("\n")).toEqual([expect.stringMatching(/^bip85kms-fleet-audit v=1 .* result=ok .* public_only=false$/)]);
+	});
+
+	it.skipIf(!hasScript)("stderr on a terminal (a pseudo-terminal): a line someone watches is a kept trail — served, exit 0, the audit line on the terminal", async () => {
+		const run = await runServe(["--seed-file", quiet], { stdin: REQUEST, stderr: "pty" });
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(0);
+		expect(run.stdout).toMatch(RESPONSE_LINE);
+		expect(run.stderr.replace(/\r\n/g, "\n").trimEnd().split("\n")).toEqual([expect.stringMatching(/^bip85kms-fleet-audit v=1 .* result=ok .* public_only=false$/)]);
+	});
+
+	it("with --audit-file, a stderr on /dev/zero is fine: the file is the audit target — served, the line is in the file", async () => {
+		const audit = tmpFile("audit.log", "", 0o600);
+		const run = await runServe(["--seed-file", quiet, "--audit-file", audit], { stdin: REQUEST, stderr: "zero" });
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(0);
+		expect(run.stdout).toMatch(RESPONSE_LINE);
+		expect(readFileSync(audit, "utf8").trimEnd().split("\n")).toEqual([expect.stringMatching(/^bip85kms-fleet-audit v=1 .* result=ok /)]);
 	});
 
 	it("a seed file literally named `-h`: still a serve that handles its own streams — a dead stderr means no response and no report, exit 1, no crash", async () => {
@@ -564,6 +858,8 @@ const canMountTmpfs = userNamespace.error === undefined && userNamespace.status 
  * write then needs what the filesystem has no room for: `lastPage` says
  * whether the file's last page is full (the write fails with ENOSPC) or has
  * 20 bytes left (the write takes those 20 and stops: a short write, no errno).
+ * The file holds complete lines up to its last byte, like any audit file
+ * that never saw a short write.
  */
 async function serveOnFullTmpfs(lastPage: "full" | "20-bytes-left"): Promise<{ status: number | null; stdout: string; stderr: string }> {
 	const mountPoint = tmpPath("full");
@@ -575,7 +871,8 @@ async function serveOnFullTmpfs(lastPage: "full" | "20-bytes-left"): Promise<{ s
 		'n=$page; [ "$6" = "20-bytes-left" ] && n=$((page - 20))',
 		'mount -t tmpfs -o size=64k,uid=0,gid=0,mode=0700 none "$1"',
 		'printf "%s\\n" "$2" > "$1/seed" && chmod 0400 "$1/seed"',
-		'head -c "$n" /dev/zero | tr "\\0" x > "$1/audit.log"',
+		'head -c $((n - 1)) /dev/zero | tr "\\0" x > "$1/audit.log"',
+		'printf "\\n" >> "$1/audit.log"',
 		// Fill what is left. Running out of space is the point: head fails, and that is fine.
 		'head -c 64k /dev/zero > "$1/filler" 2>/dev/null || true',
 		'exec "$3" "$4" "$5" fleet serve --seed-file "$1/seed" --audit-file "$1/audit.log"',
@@ -599,6 +896,55 @@ async function serveOnFullTmpfs(lastPage: "full" | "20-bytes-left"): Promise<{ s
 	return { status, stdout, stderr };
 }
 
+/**
+ * `fleet serve` TWICE on a tmpfs that is full at the first request: the
+ * first audit write is cut short (20 bytes land, the rest does not fit) and
+ * that request is refused; the space is freed; the second request finds an
+ * audit file whose last line has no line end. Returns what each run printed
+ * and the audit file as it was left.
+ */
+async function serveAfterShortWriteOnTmpfs(): Promise<{ first: { status: string; stdout: string; stderr: string }; second: { status: string; stdout: string; stderr: string }; audit: string }> {
+	const mountPoint = tmpPath("short");
+	const out = tmpPath("short-out");
+	mkdirSync(mountPoint);
+	mkdirSync(out);
+	mkdirSync(join(out, "reports"));
+	const script = [
+		"set -eu",
+		"umask 077",
+		"page=$(getconf PAGESIZE)",
+		'mount -t tmpfs -o size=64k,uid=0,gid=0,mode=0700 none "$1"',
+		'printf "%s\\n" "$2" > "$1/seed" && chmod 0400 "$1/seed"',
+		// complete lines, 20 bytes short of a full last page: what the first audit write gets is those 20 bytes
+		'head -c $((page - 21)) /dev/zero | tr "\\0" x > "$1/audit.log"',
+		'printf "\\n" >> "$1/audit.log"',
+		'head -c 64k /dev/zero > "$1/filler" 2>/dev/null || true',
+		// Each request's exit status is kept: a refusal is the point of the first one.
+		"set +e",
+		'printf "%s" "$3" | "$4" "$5" "$6" fleet serve --seed-file "$1/seed" --audit-file "$1/audit.log" > "$7/first.out" 2> "$7/first.err"',
+		'echo $? > "$7/first.status"',
+		'rm "$1/filler"',
+		'printf "%s" "$3" | "$4" "$5" "$6" fleet serve --seed-file "$1/seed" --audit-file "$1/audit.log" > "$7/second.out" 2> "$7/second.err"',
+		'echo $? > "$7/second.status"',
+		// The mount dies with the namespace: the file is copied out first.
+		'cp "$1/audit.log" "$7/audit.log"',
+	].join("\n");
+	const child = spawn("unshare", ["-Urm", "sh", "-c", script, "sh", mountPoint, QUIET_MNEMONIC, REQUEST, process.execPath, TSX, CLI, out], {
+		cwd: REPO,
+		stdio: ["ignore", "pipe", "pipe"],
+		env: reportEnv(join(out, "reports")),
+	});
+	const run = await collect(child);
+	expect(run.stderr).toBe("");
+	expect(run.status).toBe(0);
+	const read = (name: string): string => readFileSync(join(out, name), "utf8");
+	return {
+		first: { status: read("first.status"), stdout: read("first.out"), stderr: read("first.err") },
+		second: { status: read("second.status"), stdout: read("second.out"), stderr: read("second.err") },
+		audit: read("audit.log"),
+	};
+}
+
 describe.skipIf(!canMountTmpfs)("fleet serve on a full filesystem (a tmpfs in a user namespace: a real write(2) fails on the real audit descriptor)", () => {
 	it("the audit file's last page is full — the append has no room (ENOSPC): no response, exit 1, one line on stderr", async () => {
 		const run = await serveOnFullTmpfs("full");
@@ -614,5 +960,26 @@ describe.skipIf(!canMountTmpfs)("fleet serve on a full filesystem (a tmpfs in a 
 		expect(run.stderr).toMatch(
 			new RegExp(`^bip85kms: error: cannot write the audit line to ".*audit\\.log" \\(short write: 20 of ${quietAuditLine.length + 1} bytes\\); refusing to serve unaudited\\n$`),
 		);
+	});
+
+	it("a short write, then space freed, then a second request: the file holds the truncated line — kept —, its line end, and the second line at a line of its own", async () => {
+		const run = await serveAfterShortWriteOnTmpfs();
+		// The first request: 20 bytes of room, so its audit line is cut short and nothing is released.
+		expect(run.first.status).toBe("1\n");
+		expect(run.first.stdout).toBe("");
+		expect(run.first.stderr).toMatch(
+			new RegExp(`^bip85kms: error: cannot write the audit line to ".*audit\\.log" \\(short write: 20 of ${quietAuditLine.length + 1} bytes\\); refusing to serve unaudited\\n$`),
+		);
+		// The second: served and audited.
+		expect(run.second.status).toBe("0\n");
+		expect(run.second.stdout).toMatch(RESPONSE_LINE);
+		expect(run.second.stderr).toBe("");
+		// The file, line by line: what was there before, the fragment of the refused line, then a line of its own.
+		expect(run.audit.split("\n")).toEqual([
+			expect.stringMatching(/^x+$/),
+			"bip85kms-fleet-audit",
+			expect.stringMatching(/^bip85kms-fleet-audit v=1 ts=\S+ key=- from=- root=[0-9a-f]{8} event=derive result=ok source=seed-file id=mac:020000000001 purposes=root_pw public_only=false$/),
+			"",
+		]);
 	});
 });

@@ -230,11 +230,18 @@ bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35Qwg
   the response itself is, and the audit file must take every byte of it. When
   that fails — the client's pipe closed, a full disk, a filesystem that went
   read-only — **no response is released**: the exit code is `1`, and one line
-  on the stream that still works says so. Never a stack trace.
-* **`/dev/null` is not an audit target.** stderr redirected there
-  (`2>/dev/null`, or descriptor 2 closed at exec — Node re-opens it on
-  `/dev/null`) would throw the line away, so `fleet serve` refuses and names
-  `--audit-file`. `--audit-file /dev/null` is refused for the same reason.
+  on the stream that still works says so. Never a stack trace. A line a full
+  disk cut short stays in the audit file as it landed — the record of a
+  release that was refused —, and the next line gets a line of its own: a
+  file that does not end in a line end is given one first, and a failure to
+  write that is a failed audit write too.
+* **`/dev/null` is not an audit target — nor is any other character device
+  that is not a terminal.** stderr redirected there (`2>/dev/null`, or
+  descriptor 2 closed at exec — Node re-opens it on `/dev/null`) would throw
+  the line away, so `fleet serve` refuses and names `--audit-file`;
+  `2>/dev/zero` takes the line and records nothing, and is refused the same
+  way. A pipe, a regular file and a terminal are audit targets.
+  `--audit-file /dev/null` is refused for the same reason.
 * If stdout refuses the *response* after its audit line was written, that is
   one line on stderr and exit `1` — the release is on record; a second audit
   line is never written.
@@ -294,7 +301,8 @@ over the complete registry with every Wi-Fi network named.
   an error message. Refusals name the rule that was broken, never the request.
 * **Fail closed.** An insecure seed file, an unknown scheme, a malformed
   request, an audit file that cannot be opened, an audit line that could not
-  be written, an audit target that is `/dev/null`: each is a refusal, never a
+  be written, an audit target that would not keep the line (`/dev/null`, any
+  other character device that is not a terminal): each is a refusal, never a
   fallback.
 * **The seed is pinned.** A deployment names its fleet seed by the master
   fingerprint (`--expect-root`) and refuses to derive from any other.

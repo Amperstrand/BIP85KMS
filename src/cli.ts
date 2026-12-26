@@ -42,7 +42,7 @@ import { deriveFleet } from "./fleet/derive";
 import { purposeDefinition } from "./fleet/purposes";
 import { isFleetId, isFleetPurpose } from "./fleet/scheme";
 import { MAX_SEED_FILE_BYTES, openSeedFileSource } from "./fleet/node/seed-file-source";
-import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, isDevNull, readAllInput, serve, type ServeOptions } from "./fleet/node/serve";
+import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, isDevNull, nonTerminalCharacterDevice, readAllInput, serve, type ServeOptions } from "./fleet/node/serve";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILED = 1;
@@ -191,7 +191,9 @@ Usage:
 
   --seed-file PATH    default ${DEFAULT_SEED_FILE}
   --audit-file PATH   append the audit line to this file instead of stderr
-                       (opened before the request is read; /dev/null is refused)
+                       (opened before the request is read; a target that would
+                       not keep the line is refused; a line a full disk cut
+                       short is given its line end first)
   --expect-root 8HEX  the BIP-32 master fingerprint of the fleet seed, as
                         "bip85kms fleet root" prints it (public, not secret).
                         A seed with another fingerprint is refused (exit 1)
@@ -203,7 +205,9 @@ the seed's master fingerprint, id, purposes, public_only — never a value),
 writes the response JSON to stdout — ONLY once that audit line is written.
 If it cannot be written (stderr failed, the audit file is full or read-only),
 there is NO response: exit 1, one line on the stream that still works. stderr
-on /dev/null is refused too: it would discard the line.
+on /dev/null is refused too: it would discard the line. So is stderr on any
+other character device that is not a terminal, as with 2>/dev/zero: none of
+them is known to keep the line. A pipe, a file and a terminal are.
 No prompts, no network, no state.
 
 authorized_keys line (sshd is the authenticator and the revocation point):
@@ -267,6 +271,8 @@ export interface CliIo {
 	readonly now?: () => Date;
 	/** True when the real stderr is /dev/null (serve.ts, isDevNull): `fleet serve` refuses without --audit-file then. */
 	readonly stderrIsDevNull?: boolean;
+	/** The character device the real stderr is on when it is not a terminal (serve.ts, nonTerminalCharacterDevice): `fleet serve` refuses without --audit-file then too. */
+	readonly stderrCharacterDevice?: string;
 }
 
 class UsageError extends Error {}
@@ -722,6 +728,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		stderr: process.stderr,
 		env: process.env,
 		stderrIsDevNull: isDevNull(process.stderr.fd),
+		stderrCharacterDevice: nonTerminalCharacterDevice(process.stderr.fd) ?? undefined,
 	};
 	main(argv, io).then(
 		(code) => {
