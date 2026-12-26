@@ -282,11 +282,18 @@ that lets group or other read it (`chmod 0600`) — serving is refused: never
 unaudited. A pre-existing file is not tightened behind the operator's back,
 because the trail lists every identifier and purpose requested.
 
-**`/dev/null` is not an audit target.** A line written there is thrown away.
-Without `--audit-file`, stderr redirected to it (`2>/dev/null`, or descriptor
-2 closed at exec — Node re-opens a closed stdio descriptor on `/dev/null`) is
-refused, as is `--audit-file /dev/null`. It is told by device number, `fstat`
-of the descriptor against `stat` of `/dev/null`: a descriptor has no path.
+**`/dev/null` is not an audit target — nor is any other character device
+that is not a terminal.** A line written to `/dev/zero` is not lost to an
+error: the device takes it and records nothing. Without `--audit-file`,
+stderr redirected to `/dev/null` (`2>/dev/null`, or descriptor 2 closed at
+exec — Node re-opens a closed stdio descriptor on `/dev/null`) is refused, as
+is `--audit-file /dev/null`. That is told by device number, `fstat` of the
+descriptor against `stat` of `/dev/null`: a descriptor has no path. Any other
+character device that is not a terminal is refused in stderr mode by `fstat`
+alone (`S_ISCHR`, and not `isatty`), named by the path `/proc/self/fd/2`
+still knows or by its device numbers. A pipe, a regular file and a terminal
+are audit targets; what the reader of a pipe does with the line is not
+something the process can see.
 
 **The audit line is written before the response — and the response depends on
 it.** A release is recorded before it is attempted, and the record must have
@@ -296,6 +303,13 @@ ENOSPC — afterwards, through the write callback and as an `error` event);
 with it, the audit file must take every byte of the line. When the line could
 not be written, no response is released: the exit code is `1`, and one line on
 the stream that still works says so. Never unaudited, never a stack trace.
+
+A write that took only part of the line leaves a fragment in the audit file:
+the record of a release that was refused. It is left in place, and the next
+line gets a line of its own — when the file does not end in a line end, one
+is written first, and a failure to write it is a failed audit write (no
+response). A file this account cannot read back (mode `0200`) cannot be
+looked at, and is appended to as before.
 
 If stdout refuses the *response* after its audit line was written, that is one
 line on stderr and exit `1`: never a stack trace, never a second audit line.

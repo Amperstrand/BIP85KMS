@@ -62,12 +62,23 @@
  *     the response to stdout (see attempt()) — a real stream reports a
  *     failure (EPIPE, ENOSPC, a read-only descriptor) only afterwards, and
  *     through an `error` event too;
- *   - a target that is /dev/null would take the line and throw it away: it
- *     is refused as well (isDevNull()).
+ *   - a target that would take the line and keep it nowhere is refused
+ *     before anything is read: /dev/null (isDevNull()), and — in stderr
+ *     mode — every other character device that is not a terminal
+ *     (nonTerminalCharacterDevice(): `2>/dev/zero` accepts every write and
+ *     records nothing). A pipe, a regular file and a terminal are kept
+ *     trails, or lead to someone; what the reader of a pipe does with the
+ *     line is not something a process can see.
  *
  * When the audit line cannot be written, NO response is written, the exit
  * code is 1 and one line says so on the stream that still works — it is
  * handled like every other refusal: never a stack trace.
+ *
+ * A write that took only PART of a line leaves a fragment in the audit
+ * file: the record of a release that was refused. It stays (it is
+ * evidence), and the next line gets a line of its own: when the file does
+ * not end in a line end, one is written first, an audit write like any
+ * other (so a failure here is no response too).
  *
  * The index and the path are public information (unkeyed), so they may appear
  * in the response; a `value` is written to stdout only, never to the audit
@@ -80,7 +91,8 @@
  * never a second audit line.
  */
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync, writeSync, type Stats } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, readlinkSync, statSync, writeSync, type Stats } from "node:fs";
+import { isatty } from "node:tty";
 import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import { concatBytes } from "@noble/hashes/utils";
@@ -144,10 +156,23 @@ export interface ServeIo {
 	 */
 	readonly stderrIsDevNull?: boolean;
 	/**
-	 * How a line is appended to the audit file's descriptor: one write(2) that
-	 * must take all of it, returning how many bytes it took. serve() uses
-	 * write(2) itself; a test substitutes one that fails (ENOSPC, EBADF) or
-	 * comes back short, to prove the response depends on it.
+	 * The character device stderr is open on when it is one that is not a
+	 * terminal (nonTerminalCharacterDevice of its descriptor): the path it
+	 * was opened by, `/dev/zero` for `2>/dev/zero`, else its device numbers.
+	 * Without --audit-file that is the audit stream, and it would not keep
+	 * the line: serving is refused. Not given for a terminal, a pipe, a
+	 * regular file, or a descriptor that cannot be stat'ed. /dev/null is such
+	 * a device too; `stderrIsDevNull` is checked first, so its refusal keeps
+	 * its own message.
+	 */
+	readonly stderrCharacterDevice?: string;
+	/**
+	 * How a line is appended to the audit file's descriptor: one write(2) per
+	 * call, which must take all of it, returning how many bytes it took. It
+	 * writes the audit line, and the line end that a truncated line before
+	 * it is owed. serve() uses write(2) itself; a test substitutes one that
+	 * fails (ENOSPC, EBADF) or comes back short, to prove the response
+	 * depends on it.
 	 */
 	readonly writeAudit?: (fd: number, chunk: string) => number;
 }
@@ -338,7 +363,12 @@ function safeRequestFields(raw: Uint8Array): { id: string; purposes: string; pub
 /** The audit file is refused; the message is the whole reason and carries nothing but its path and metadata. */
 class AuditFileRefused extends Error {}
 
-/** write(2) took only part of a line: that is how a disk that runs full fails — no errno, just fewer bytes. */
+/**
+ * write(2) took only part of a line: that is how a disk that runs full
+ * fails — no errno, just fewer bytes. What did land stays in the file — the
+ * record of a release that was refused —, and the next serve gives it its
+ * line end (openAuditFile, `unfinishedLine`).
+ */
 class ShortWrite extends Error {}
 
 let devNullDevice: number | null | undefined;
@@ -372,6 +402,84 @@ function isDevNullStat(stat: Stats): boolean {
 }
 
 /**
+ * The character device an open descriptor is on, when it is one that is NOT
+ * a terminal — `/dev/zero` for `2>/dev/zero` —, and null for everything else.
+ *
+ * In stderr mode the audit line goes to whatever descriptor 2 is. A pipe
+ * hands it to a reader (under sshd: the client), a regular file keeps it, a
+ * terminal shows it to someone; but a character device that is not a
+ * terminal takes every write without an error and is not known to keep
+ * anything: `2>/dev/zero` served a request with nothing recorded anywhere.
+ * /dev/null is one of these (isDevNull() names it, and its refusal keeps its
+ * own message); this is the rule for all the others.
+ *
+ * The device is named by the path the descriptor was opened by — readlink of
+ * /proc/self/fd/N, where the kernel still knows it —, else by its device
+ * numbers, `major:minor`: a descriptor has no path of its own, and where
+ * there is no /proc there is nothing to ask.
+ */
+export function nonTerminalCharacterDevice(fd: number): string | null {
+	let stat: Stats;
+	try {
+		stat = fstatSync(fd);
+	} catch {
+		return null;
+	}
+	if (!stat.isCharacterDevice() || isatty(fd)) return null;
+	try {
+		const path = readlinkSync(`/proc/self/fd/${fd}`).replace(/ \(deleted\)$/, "");
+		if (path.startsWith("/")) return oneLine(path);
+	} catch {
+		// Not to be named by a path here: its device numbers still name it.
+	}
+	// A device number as the kernel reports it (glibc's dev_t): the major in bits 8…19 and 32…63, the minor in bits 0…7 and 12…31.
+	const major = (Math.floor(stat.rdev / 0x100) % 0x1000) + Math.floor(stat.rdev / 2 ** 32) * 0x1000;
+	const minor = (stat.rdev % 0x100) + (Math.floor(stat.rdev / 0x1000) % 0x100000) * 0x100;
+	return `${major}:${minor}`;
+}
+
+/** The audit file, opened for appending — and whether it ends in an unfinished line. */
+interface OpenedAuditFile {
+	readonly fd: number;
+	/**
+	 * True when the file is not empty and does not end in a line end: a SHORT
+	 * write left a fragment. Null when that cannot be seen.
+	 */
+	readonly unfinishedLine: boolean | null;
+}
+
+/**
+ * Whether the last line of the audit file is complete — the file is empty,
+ * or ends in a line end. Looked at through a second, READ-ONLY open of the
+ * path: the append descriptor is write-only. Null when it cannot be seen:
+ * the file cannot be read by this account (mode 0200 — the operator's
+ * choice, and no reason to refuse a file that takes every line), or the path
+ * names another file now than the one that was opened (the trail was rotated
+ * in between; the lines of this run go to the file that was opened, as
+ * O_APPEND says — not this function's to judge).
+ */
+function lastLineIsComplete(path: string, opened: Stats): boolean | null {
+	if (opened.size === 0) return true;
+	let fd: number;
+	try {
+		fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+	} catch {
+		return null;
+	}
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile() || stat.dev !== opened.dev || stat.ino !== opened.ino) return null;
+		if (stat.size === 0) return true; // truncated since it was opened: nothing unfinished is left
+		const last = Buffer.alloc(1);
+		return readSync(fd, last, 0, 1, stat.size - 1) === 1 ? last[0] === 0x0a : null;
+	} catch {
+		return null; // cannot be seen; the write of the line decides then, as it always did
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
  * Opens the audit file for appending. One write(2) per line with O_APPEND is
  * atomic on a regular file, so concurrent sessions interleave whole lines.
  * Anything that is not a regular file is refused (a FIFO with no reader would
@@ -383,8 +491,13 @@ function isDevNullStat(stat: Stats): boolean {
  * lists every identifier and purpose requested, by key and address. It is
  * not tightened behind the operator's back: that could break whatever else
  * reads it. Fix it with `chmod 0600` and serve again.
+ *
+ * What is reported about the file's last line lets serve() give a truncated
+ * line its line end before the next one (see there for why the fragment is
+ * kept).
  */
-function openAuditFile(path: string): number {
+function openAuditFile(path: string): OpenedAuditFile {
+	// O_NONBLOCK is only for the open itself; the write side of a regular file ignores it.
 	const fd = openSync(
 		path,
 		fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
@@ -400,12 +513,13 @@ function openAuditFile(path: string): number {
 				`it is mode 0${mode.toString(8)}: group or other can read an inventory of what was requested — chmod 0600 it`,
 			);
 		}
+		// The look at the last line comes last: a file that is refused is not read.
+		const complete = lastLineIsComplete(path, stat);
+		return { fd, unfinishedLine: complete === null ? null : !complete };
 	} catch (error) {
 		closeSync(fd);
 		throw error;
 	}
-	// O_NONBLOCK was only for the open itself; the write side of a regular file ignores it.
-	return fd;
 }
 
 /**
@@ -481,10 +595,12 @@ function whatOf(error: unknown): string {
  * goes into every audit line as `root=`.
  *
  * The order of a request is fixed: audit target (a file that cannot be
- * opened, or stderr that is /dev/null, refuses first), seed, seed identity,
- * then — and only now — stdin; the audit line, awaited; the response,
- * awaited. A failed write to any stream is never an uncaught exception here,
- * and it always costs exit code 1.
+ * opened, a truncated line in it that cannot be given its line end, or a
+ * stderr that would not keep the line — /dev/null, any other character
+ * device that is not a terminal — refuses first), seed, seed identity, then
+ * — and only now — stdin; the audit line, awaited; the response, awaited. A
+ * failed write to any stream is never an uncaught exception here, and it
+ * always costs exit code 1.
  */
 export async function serve(
 	openSource: (warn: (message: string) => void) => KeySource,
@@ -522,6 +638,10 @@ export async function serve(
 
 	let auditFd: number | null = null;
 	/**
+	 * The audit file's write(2) — one call per line, which must take all of it.
+	 */
+	const writeAuditLine: (fd: number, chunk: string) => number = io.writeAudit ?? ((fd, chunk) => writeSync(fd, chunk));
+	/**
 	 * The audit line could not be written. NOTHING else leaves the process on
 	 * stdout now: one line says so on the stream that may still work — stderr,
 	 * unless stderr is the audit stream that just failed, then stdout, which
@@ -537,8 +657,9 @@ export async function serve(
 	// The audit target comes first: a KMS that cannot audit refuses without
 	// reading the seed and without waiting on a client.
 	if (options.auditFile !== undefined) {
+		let opened: OpenedAuditFile;
 		try {
-			auditFd = openAuditFile(options.auditFile);
+			opened = openAuditFile(options.auditFile);
 		} catch (error) {
 			// The open IS the writability check: a read-only file, a read-only
 			// filesystem, a directory, a device — each fails right here.
@@ -550,12 +671,46 @@ export async function serve(
 			await settled();
 			return { exitCode: 1, auditLine: "" };
 		}
+		auditFd = opened.fd;
+		// The last line in the file may be a FRAGMENT — what a short write
+		// left behind when the disk ran full under the previous request's
+		// audit line, and that request was refused. It is left exactly as it
+		// is: it is evidence, the record of a release that was refused. But
+		// the line THIS request writes has to start at a line of its own, or
+		// a reader that walks the file line by line reads the two as one
+		// (`…-auditbip85kms-fleet-audit v=1 …`). So the fragment's missing
+		// line end is written first — an audit write like any other: one that
+		// fails means no response.
+		if (opened.unfinishedLine === true) {
+			let failed: Error | null = null;
+			try {
+				if (writeAuditLine(auditFd, "\n") !== 1) failed = new ShortWrite("short write: 0 of 1 bytes");
+			} catch (error) {
+				failed = error as Error;
+			}
+			if (failed !== null) {
+				const refusal = await unaudited(failed);
+				closeSync(auditFd);
+				auditFd = null;
+				return refusal;
+			}
+		}
 	} else if (io.stderrIsDevNull === true) {
 		// stderr is the null device: the audit line would vanish. It cannot
 		// be said there — stdout is the stream that may still work.
 		await attempt(
 			io.stdout,
 			"bip85kms: error: stderr is /dev/null, so the audit line would be discarded; refusing to serve unaudited — pass --audit-file <path>\n",
+		);
+		return { exitCode: 1, auditLine: "" };
+	} else if (io.stderrCharacterDevice !== undefined) {
+		// Any other character device that is not a terminal — /dev/zero is
+		// the one to hand: it takes every write and keeps nothing, without an
+		// error — would lose the line just the same: refused before the seed
+		// and before the request, and said on stdout for the same reason.
+		await attempt(
+			io.stdout,
+			`bip85kms: error: stderr is a character device (${oneLine(io.stderrCharacterDevice)}), so the audit line would not be kept; refusing to serve unaudited — pass --audit-file <path>\n`,
 		);
 		return { exitCode: 1, auditLine: "" };
 	}
@@ -568,11 +723,6 @@ export async function serve(
 	 * could not be established.
 	 */
 	let root = "-";
-
-	/**
-	 * The audit file's write(2) — one call per line, which must take all of it.
-	 */
-	const writeAuditLine: (fd: number, chunk: string) => number = io.writeAudit ?? ((fd, chunk) => writeSync(fd, chunk));
 
 	/**
 	 * Writes exactly one audit line and reports how that ended: null once it
