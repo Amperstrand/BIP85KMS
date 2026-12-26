@@ -82,6 +82,7 @@ export type FleetErrorCode =
 	| "UNKNOWN_KEY"
 	| "MISSING_KEY"
 	| "DUPLICATE_KEY"
+	| "ESCAPED_KEY"
 	| "UNKNOWN_SCHEME"
 	| "BAD_PURPOSES"
 	| "DUPLICATE_PURPOSE"

@@ -108,6 +108,42 @@ describe("schema: exactly four keys, each present once", () => {
 		);
 	});
 
+	it("a key written with a JSON escape is refused — an escaped spelling could hide a duplicate from the count", () => {
+		const cases = {
+			// "\u0069d" IS "id" to JSON.parse: with a plain "id" as well it kept the last one.
+			"escaped id, then plain id": '{"\\u0069d":"mac:001122334455","id":"mac:001122334455","scheme":"conwrt-bip85-v1","purposes":["root_pw"],"public_only":false}',
+			"plain id, then escaped id": '{"id":"mac:001122334455","\\u0069d":"mac:001122334455","scheme":"conwrt-bip85-v1","purposes":["root_pw"],"public_only":false}',
+			"escaped public_only twice": JSON.stringify(VALID).replace(
+				'"public_only":false',
+				'"public_only":true,"public\\u005fonly":false',
+			),
+			// alone, it would have been a perfectly valid request
+			"escaped scheme alone": JSON.stringify(VALID).replace('"scheme"', '"\\u0073cheme"'),
+			"an escaped unknown key": `${JSON.stringify(VALID).slice(0, -1)}, "\\u0078": 1}`,
+			"an escaped quote inside a key": `${JSON.stringify(VALID).slice(0, -1)}, "a\\"b": 1}`,
+		};
+		for (const [name, text] of Object.entries(cases)) {
+			const error = refusal(text);
+			expect(error.code, name).toBe("ESCAPED_KEY");
+			// the refusal names the rule, never the request
+			expect(error.message, name).not.toContain("u0069");
+			expect(error.message, name).not.toContain("001122334455");
+		}
+		// … and JSON.parse alone accepts every one of them.
+		for (const text of Object.values(cases)) expect(() => JSON.parse(text), text).not.toThrow();
+	});
+
+	it("an escape in a VALUE is not a key: the key count is about keys", () => {
+		// an unknown key whose value holds an escaped quote followed by what looks like `": `
+		const note = `${JSON.stringify(VALID).slice(0, -1)}, "note": "a \\" (not a key) x: 1"}`;
+		expect(refusal(note).code).toBe("UNKNOWN_KEY");
+		// a value that decodes to what looks like a key token never counts as a second "id"
+		const hidden = `${JSON.stringify(VALID).slice(0, -1)}, "note": "\\"id\\":1"}`;
+		expect(refusal(hidden).code).toBe("UNKNOWN_KEY");
+		// a purpose string containing a key-looking token fails the purpose grammar, nothing else
+		expect(refusal(JSON.stringify({ ...VALID, purposes: ['"id":1'] })).code).toBe("BAD_PURPOSES");
+	});
+
 	it.each(["bip85-v1", "conwrt-bip85-v2", "conwrt-bip85-v1 ", "", null, 1, {}, []])("foreign scheme %j", (scheme) => {
 		expect(refusal({ ...VALID, scheme }).code).toBe("UNKNOWN_SCHEME");
 	});
