@@ -157,7 +157,7 @@ One process serves one request: stdin → request, stdout → response, exit `0`
 otherwise exit `1` with a one-line message. No prompts, no network, no state.
 
 ```
-restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>
 ```
 
 ```sh
@@ -170,9 +170,14 @@ That `authorized_keys` line is the whole access model: sshd authenticates,
 or X11 forwarding, no pty), and deleting the line revokes the key. A
 client-supplied command is ignored; only the request on stdin reaches the KMS.
 
-Pin the seed in it: `command="bip85kms fleet serve --expect-root <fingerprint>"`
-makes a KMS that is handed the wrong seed file refuse every request instead of
-serving a different key set.
+**Use the absolute path.** sshd runs a forced command with *its own* `PATH`,
+which need not contain `/usr/local/bin` — where the install step above puts
+the wrapper. A wrong path fails closed (`command not found`, exit 127), but
+that is a confusing way to find out.
+
+**Pin the seed in it.** `--expect-root <fingerprint>` makes a KMS that is
+handed the wrong seed file refuse every request, instead of quietly serving
+a different key set.
 
 One **audit line** is written per request and never contains a value:
 

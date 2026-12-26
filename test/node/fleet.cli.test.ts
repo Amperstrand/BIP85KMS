@@ -878,7 +878,10 @@ describe("cli (in-process)", () => {
 		}
 		const serveHelp = makeIo();
 		await main(["help", "fleet", "serve"], serveHelp.io);
-		expect(serveHelp.out()).toContain('restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>');
+		// The forced command is documented with an ABSOLUTE path: sshd's own PATH need not hold /usr/local/bin.
+		expect(serveHelp.out()).toContain('restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>');
+		expect(serveHelp.out()).not.toContain('command="bip85kms fleet serve');
+		expect(serveHelp.out()).toContain("ITS OWN PATH");
 		expect(serveHelp.out()).toContain("ExposeAuthInfo");
 	});
 

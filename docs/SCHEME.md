@@ -233,7 +233,10 @@ Exit codes: `0` success, `1` refused or failed, `2` usage error.
 
 ### `fleet serve`
 
-    restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+    restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <master fingerprint>" ssh-ed25519 <client key>
+
+The path is absolute on purpose: sshd runs a forced command with its own
+`PATH`, which need not hold `/usr/local/bin`.
 
 One process serves one request: stdin → exactly one request (≤ 4096 bytes,
 then EOF, within 10 s); stdout → the response, one line; exit `0` on success,

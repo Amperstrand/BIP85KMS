@@ -203,7 +203,11 @@ No prompts, no network, no state.
 
 authorized_keys line (sshd is the authenticator and the revocation point):
 
-  restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+  restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>
+
+The ABSOLUTE path matters: sshd runs a forced command with ITS OWN PATH, which
+need not hold /usr/local/bin (where the README installs the wrapper). A wrong
+path fails closed — "command not found", exit 127 — but confusingly.
 
 sshd forwards this command's stderr to the CLIENT, so an audit line on
 stderr is not kept on the server: pass --audit-file for a server-side trail.
