@@ -59,6 +59,24 @@ function wordCountOf(text: string): number {
 }
 
 /**
+ * The refusal for a seed file that could not be opened: the path and what
+ * the errno means — never the file's content.
+ */
+function unreadable(path: string, code: string): FleetError {
+	const why =
+		code === "ELOOP"
+			? "it is a symlink"
+			: code === "ENOENT"
+				? "it does not exist"
+				: code === "EACCES"
+					? "permission denied"
+					: `open failed (${code})`;
+	return new FleetError("SEED_FILE_UNREADABLE", `cannot read seed file ${describe(path)}: ${why}`);
+}
+
+const errnoOf = (error: unknown): string => (error as NodeJS.ErrnoException).code ?? "ERR";
+
+/**
  * Reads the seed file and returns its text (the mnemonic). Throws FleetError
  * on any refusal; messages carry the path and the offending metadata, never
  * the file's content.
@@ -88,20 +106,16 @@ export function readSeedFile(path: string, options: SeedFileOptions = {}): strin
 	try {
 		fd = openSync(path, fsConstants.O_RDONLY | nofollow | nonblock);
 	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code ?? "ERR";
-		if (code === "ELOOP" && allowInsecure) {
-			warn(`warning: seed file ${describe(path)} is a symlink (allowed by --allow-insecure-seed-file)`);
+		const code = errnoOf(error);
+		if (code !== "ELOOP" || !allowInsecure) throw unreadable(path, code);
+		warn(`warning: seed file ${describe(path)} is a symlink (allowed by --allow-insecure-seed-file)`);
+		// Follow the link. The target can refuse for its own reasons — a
+		// DANGLING symlink is ENOENT here — and gets the same mapping: a raw
+		// Node error is never this file's way of saying no.
+		try {
 			fd = openSync(path, fsConstants.O_RDONLY | nonblock);
-		} else {
-			const why =
-				code === "ELOOP"
-					? "it is a symlink"
-					: code === "ENOENT"
-						? "it does not exist"
-						: code === "EACCES"
-							? "permission denied"
-							: `open failed (${code})`;
-			throw new FleetError("SEED_FILE_UNREADABLE", `cannot read seed file ${describe(path)}: ${why}`);
+		} catch (targetError) {
+			throw unreadable(path, errnoOf(targetError));
 		}
 	}
 

@@ -47,7 +47,9 @@ change.
 A seed file is a regular file (no symlink), owned by the running uid, mode
 `0400`, at most 4096 bytes of UTF-8 text holding the mnemonic (whitespace
 between words is free). `--allow-insecure-seed-file` relaxes the checks for
-tests and always prints a warning. The seed is never read from an environment
+tests and always prints a warning; what it lets through can still be
+unreadable, and every way of failing to open the file is the same
+`SEED_FILE_UNREADABLE` refusal. The seed is never read from an environment
 variable and there is no mnemonic argument.
 
 ### The seed is pinned by its master fingerprint

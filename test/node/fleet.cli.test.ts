@@ -151,6 +151,21 @@ describe("seed file: a 0400 file owned by the current uid, nothing else", () => 
 		mkdirSync(directory);
 		expect(errorOf(() => readSeedFile(directory, { allowInsecure: true, warn: () => {} })).code).toBe("SEED_FILE_UNREADABLE");
 	});
+
+	it("a DANGLING symlink with --allow-insecure-seed-file gets the same refusal as every other unreadable file", () => {
+		const target = `${tmpPath("dangling-target")}.missing`;
+		const link = `${target}.link`;
+		symlinkSync(target, link);
+		// without the flag it is what it is: a symlink
+		expect(errorOf(() => readSeedFile(link, { warn: () => {} })).message).toMatch(/it is a symlink/);
+		// with the flag the link is followed, and the missing TARGET is the reason — not a raw ENOENT
+		const warnings: string[] = [];
+		const error = errorOf(() => readSeedFile(link, { allowInsecure: true, warn: (m) => warnings.push(m) }));
+		expect(error.code).toBe("SEED_FILE_UNREADABLE");
+		expect(error.message).toBe(`cannot read seed file ${JSON.stringify(link)}: it does not exist`);
+		expect(error.message).not.toMatch(/ENOENT|no such file/);
+		expect(warnings.some((w) => w.includes("is a symlink (allowed by --allow-insecure-seed-file)"))).toBe(true);
+	});
 });
 
 describe("fleet seed: a 12, 15, 18, 21 or 24-word English BIP-39 mnemonic", () => {
