@@ -15,6 +15,10 @@
  * the seed-file source warns about — it behaves exactly like a real fleet
  * seed, where nothing reaches stderr before the audit line. Every other seed
  * here is a published BIP-39 test mnemonic too.
+ *
+ * Then the two rules the CLI itself has about a failed write: which
+ * invocation reports it itself (`fleet serve` — decided from the parsed
+ * arguments), and that a report never lands in a data stream.
  */
 import { spawn } from "node:child_process";
 import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
@@ -23,6 +27,7 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import bip85Vectors from "../vectors/bip-0085-test-vectors.json";
+import { handlesOwnStreams, watchStreams } from "../../src/cli";
 import { isDevNull, serve, type ServeIo } from "../../src/fleet/node/serve";
 import { openSeedFileSource } from "../../src/fleet/node/seed-file-source";
 import type { KeySource } from "../../src/fleet/source";
@@ -349,6 +354,98 @@ describe("fleet serve, the audit line in --audit-file: the file must take all of
 	});
 });
 
+// --- the CLI's own stream handling, in process --------------------------------
+
+/** A stream that records what it is given — and fails every write when asked to. */
+function fakeStream({ failWith, isTTY = false }: { failWith?: string; isTTY?: boolean } = {}) {
+	const chunks: string[] = [];
+	const stream = new Writable({
+		write(chunk, _encoding, callback) {
+			chunks.push(chunk.toString());
+			if (!failWith) return callback();
+			const error = new Error(`write ${failWith}`) as NodeJS.ErrnoException;
+			error.code = failWith;
+			callback(error);
+		},
+	});
+	return { chunks, stream: Object.assign(stream, { isTTY }) as unknown as NodeJS.WriteStream };
+}
+
+const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+describe("which invocations report their own failed writes (handlesOwnStreams)", () => {
+	it("`fleet serve` without --help/-h does; with either it is an ordinary command; `-h` as a VALUE is a file name, not help", () => {
+		expect(handlesOwnStreams(["fleet", "serve"])).toBe(true);
+		expect(handlesOwnStreams(["fleet", "serve", "--seed-file", "/etc/conwrt-fleet/master.seed", "--expect-root", "73c5da0a"])).toBe(true);
+		// the finding: a seed file literally named "-h" is a serve whose audit channel is stderr
+		expect(handlesOwnStreams(["fleet", "serve", "--seed-file", "-h"])).toBe(true);
+		expect(handlesOwnStreams(["fleet", "serve", "--seed-file=-h"])).toBe(true);
+		expect(handlesOwnStreams(["fleet", "serve", "--audit-file", "-h"])).toBe(true);
+		for (const argv of [["fleet", "serve", "--help"], ["fleet", "serve", "-h"], ["fleet", "serve", "--seed-file", "/x", "-h"], ["fleet", "serve", "--audit-file", "/a", "--help"]]) {
+			expect(handlesOwnStreams(argv), argv.join(" ")).toBe(false);
+		}
+		// every other command — and a malformed argument, which main() reports like every other error
+		for (const argv of [[], ["help"], ["fleet", "root"], ["fleet", "derive", "--seed-file", "-h"], ["serve"], ["fleet", "serve", "--bogus"], ["fleet", "serve", "--bogus", "--help"]]) {
+			expect(handlesOwnStreams(argv), argv.join(" ")).toBe(false);
+		}
+	});
+});
+
+describe("the CLI's stream watcher: a failed write is exit 1 and never a stack trace — and never a line in a data stream", () => {
+	it("a failed write to stderr: exit 1, and NOTHING on a stdout that is not a terminal — it is the command's data stream", async () => {
+		const out = fakeStream();
+		const err = fakeStream({ failWith: "EPIPE" });
+		let failures = 0;
+		const failed = watchStreams(out.stream, err.stream, () => void (failures += 1), true);
+		err.stream.write("warning: the seed is a PUBLISHED BIP-39 test mnemonic\n");
+		await tick();
+		expect(failed()).toBe("stderr");
+		expect(failures).toBe(1);
+		expect(out.chunks).toEqual([]);
+	});
+
+	it("the same on a stdout that IS a terminal: the one line is said there", async () => {
+		const out = fakeStream({ isTTY: true });
+		const err = fakeStream({ failWith: "EPIPE" });
+		const failed = watchStreams(out.stream, err.stream, () => {}, true);
+		err.stream.write("warning\n");
+		await tick();
+		expect(failed()).toBe("stderr");
+		expect(out.chunks).toEqual(["bip85kms: error: cannot write to stderr (EPIPE); the output is incomplete\n"]);
+	});
+
+	it("a failed write to stdout: one line on stderr, terminal or not", async () => {
+		const err = fakeStream();
+		const out = fakeStream({ failWith: "EPIPE" });
+		const failed = watchStreams(out.stream, err.stream, () => {}, true);
+		out.stream.write("73c5da0a\n");
+		await tick();
+		expect(failed()).toBe("stdout");
+		expect(err.chunks).toEqual(["bip85kms: error: cannot write to stdout (EPIPE); the output is incomplete\n"]);
+	});
+
+	it("silent (serve reports its own): nothing is written to the other stream, even on a terminal — only the exit code says it", async () => {
+		const out = fakeStream({ isTTY: true });
+		const err = fakeStream({ failWith: "EPIPE" });
+		const failed = watchStreams(out.stream, err.stream, () => {}, false);
+		err.stream.write("bip85kms: usage error: …\n");
+		await tick();
+		expect(failed()).toBe("stderr");
+		expect(out.chunks).toEqual([]);
+	});
+
+	it("both streams fail: the report that cannot be written does not turn into a crash, and the first failure stands", async () => {
+		const out = fakeStream({ failWith: "EPIPE", isTTY: true });
+		const err = fakeStream({ failWith: "EPIPE" });
+		const failed = watchStreams(out.stream, err.stream, () => {}, true);
+		err.stream.write("warning\n");
+		await tick();
+		await tick();
+		expect(failed()).toBe("stderr");
+		expect(out.chunks).toEqual(["bip85kms: error: cannot write to stderr (EPIPE); the output is incomplete\n"]);
+	});
+});
+
 // --- end to end: a real process, a real descriptor ----------------------------
 
 const REPO = join(import.meta.dirname, "..", "..");
@@ -420,6 +517,17 @@ describe("fleet serve end to end (spawned through tsx: a real stderr, a real exi
 		expect(run.status).toBe(1);
 		expect(run.stdout).toBe("");
 		expect(run.stderr).toBe('bip85kms: error: --audit-file "/dev/null" is /dev/null: the audit line would be discarded; refusing to serve unaudited\n');
+	});
+
+	it("a seed file literally named `-h`: still a serve that handles its own streams — a dead stderr means no response and no report, exit 1, no crash", async () => {
+		const cwd = tmpPath("cwd");
+		mkdirSync(cwd);
+		writeFileSync(join(cwd, "-h"), `${TEST_MNEMONIC_12}\n`, { mode: 0o400 });
+		chmodSync(join(cwd, "-h"), 0o400);
+		const run = await runServe(["--seed-file", "-h"], { stdin: REQUEST, stderr: "dead", cwd });
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe(NO_AUDIT_ON_STDERR);
 	});
 
 	it("control, the normal paths: exactly one response and exactly one audit line — on stderr, or in the audit file with nothing on stderr", async () => {

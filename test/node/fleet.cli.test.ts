@@ -937,12 +937,12 @@ function runCli(args: string[], input?: string) {
  * `reports` if it does — with stderr dead, that file is the only place a
  * crash shows.
  */
-async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" | "stderr")[], reports: string) {
-	const child = spawn(TSX, ["src/cli.ts", ...args], {
-		cwd: REPO,
-		stdio: ["ignore", "pipe", "pipe"],
-		env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() },
-	});
+async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" | "stderr")[], reports: string, input?: string) {
+	const env = { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() };
+	const child =
+		input === undefined
+			? spawn(TSX, ["src/cli.ts", ...args], { cwd: REPO, stdio: ["ignore", "pipe", "pipe"], env })
+			: spawn(TSX, ["src/cli.ts", ...args], { cwd: REPO, stdio: ["pipe", "pipe", "pipe"], env });
 	let stdout = "";
 	let stderr = "";
 	child.stdout.setEncoding("utf8");
@@ -955,6 +955,7 @@ async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" |
 	});
 	// The client goes away BEFORE the child writes.
 	for (const stream of closed) child[stream].destroy();
+	if (input !== undefined) child.stdin?.end(input);
 	const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
 	return { status, stdout, stderr, crashed: readdirSync(reports).length > 0 };
 }
@@ -1068,13 +1069,23 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 		}
 	});
 
-	it("a stderr nobody reads any more (the client is gone) does not kill the command: the report goes to stdout, exit 1, no crash", async () => {
+	it("a stderr nobody reads any more (the client is gone) does not kill the command: exit 1, stdout holds ONLY the fingerprint — no diagnostic line in the data stream — and no crash", async () => {
 		const seed = tmpFile("spawn-stderr-gone.seed", SEED);
 		const run = await runCliWithClosedPipe(["fleet", "root", "--seed-file", seed], ["stderr"], reportsDir());
-		// The fingerprint first; the published-test-seed warning was lost with stderr, and that is reported.
+		// The fingerprint, and nothing else: the published-test-seed warning was lost with stderr,
+		// and a report on stdout would be read as data by anything that parses it.
 		expect(run.crashed).toBe(false);
 		expect(run.status).toBe(1);
-		expect(run.stdout).toBe(`${TEST_ROOT_12}\nbip85kms: error: cannot write to stderr (EPIPE); the output is incomplete\n`);
+		expect(run.stdout).toBe(`${TEST_ROOT_12}\n`);
+		expect(run.stderr).toBe("");
+	});
+
+	it("the same for `fleet derive`: stdout holds ONLY the response — a diagnostic line would be read as data; exit 1 carries the failed write", async () => {
+		const seed = tmpFile("spawn-stderr-gone-derive.seed", SEED);
+		const run = await runCliWithClosedPipe(["fleet", "derive", "--seed-file", seed, "--request", "-"], ["stderr"], reportsDir(), REQUEST);
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe(goldenLine());
 		expect(run.stderr).toBe("");
 	});
 

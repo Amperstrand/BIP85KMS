@@ -557,13 +557,15 @@ async function cmdFleetDerive(args: readonly string[], io: CliIo): Promise<numbe
 	}
 }
 
+const SERVE_FLAGS: Readonly<Record<string, FlagSpec>> = {
+	"seed-file": { kind: "value" },
+	"allow-insecure-seed-file": { kind: "boolean" },
+	"audit-file": { kind: "value" },
+	"expect-root": { kind: "value" },
+};
+
 async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number> {
-	const { values, help } = parseFlags(args, {
-		"seed-file": { kind: "value" },
-		"allow-insecure-seed-file": { kind: "boolean" },
-		"audit-file": { kind: "value" },
-		"expect-root": { kind: "value" },
-	});
+	const { values, help } = parseFlags(args, SERVE_FLAGS);
 	if (help) {
 		io.stdout.write(`${HELP_SERVE}\n`);
 		return EXIT_OK;
@@ -579,6 +581,70 @@ async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number
 	// The seed's warnings go to stderr THROUGH serve(): it watches every line
 	// this run writes there, the audit line included.
 	return (await serve((warn) => openSeedFileSource(seedFile, { allowInsecure, warn }), { ...io, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS }, options)).exitCode;
+}
+
+/**
+ * True for an invocation of the one command that handles its own streams:
+ * `fleet serve` WITHOUT `--help`/`-h`. serve.ts awaits every write that
+ * matters and reports a failed one as a refusal — so a watcher that answers a
+ * failed stderr write with a line on stdout would be in its way: without
+ * --audit-file stderr carries the audit line, and stdout must carry the
+ * response or a refusal, never a report.
+ *
+ * `--help` never reaches serve(), so with it on the command line serve is
+ * treated like every other command. Whether it was asked for is read from
+ * the PARSED arguments, not from argv: `--seed-file -h` names a file called
+ * "-h" and asks for nothing.
+ */
+export function handlesOwnStreams(argv: readonly string[]): boolean {
+	if (argv[0] !== "fleet" || argv[1] !== "serve") return false;
+	try {
+		return !parseFlags(argv.slice(2), SERVE_FLAGS).help;
+	} catch {
+		return false; // a malformed argument: main() reports it like every other error
+	}
+}
+
+/**
+ * Watches the two output streams of the process. A failed write — EPIPE,
+ * ENOSPC — is an asynchronous `error` event on the stream, i.e. without a
+ * listener an uncaught exception: a stack trace and exit 1 by crash. Here
+ * `onFailed` runs (the exit code becomes 1), also for a write that fails
+ * after the command returned its own code: a failed write outlives the
+ * verdict.
+ *
+ * With `report`, the failure is also said in ONE line on the other stream,
+ * where that cannot spoil data: never on stdout unless stdout is a terminal
+ * (see below). A command that reports its own refusals — `fleet serve` — passes
+ * false: its stdout carries the response or one refusal, never a report.
+ *
+ * Returns which stream failed first ("stdout", "stderr", or null).
+ */
+export function watchStreams(
+	stdout: NodeJS.WriteStream,
+	stderr: NodeJS.WriteStream,
+	onFailed: () => void,
+	report: boolean,
+): () => "stdout" | "stderr" | null {
+	let failed: "stdout" | "stderr" | null = null;
+	const watch = (stream: NodeJS.WriteStream, name: "stdout" | "stderr", other: NodeJS.WriteStream): void => {
+		stream.on("error", (error: NodeJS.ErrnoException) => {
+			if (failed !== null) return; // already reported — possibly INTO this stream
+			failed = name;
+			onFailed();
+			// A failed write to stderr is reported on stdout only when stdout is
+			// a TERMINAL. Else stdout is the command's data stream — a
+			// fingerprint, a response, a JSON summary — and a diagnostic line
+			// in it would be read as data. Then exit 1 says it, and nothing
+			// else does.
+			if (report && (name === "stdout" || other.isTTY)) {
+				other.write(`bip85kms: error: cannot write to ${name} (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
+			}
+		});
+	};
+	watch(stdout, "stdout", stderr);
+	watch(stderr, "stderr", stdout);
+	return () => failed;
 }
 
 /** The CLI, with its I/O injected for tests. Returns the process exit code. */
@@ -635,29 +701,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	const argv = process.argv.slice(2);
 	// A failed write to stdout OR stderr (EPIPE, ENOSPC) is an ASYNC `error`
 	// event on the stream — an uncaught exception, i.e. a stack trace and
-	// exit 1 by crash.
-	// `fleet serve` handles its own streams (serve.ts): it awaits the audit
-	// line and the response, a failed write is a refusal there, and its
-	// stdout must carry nothing but the response or that refusal.
-	// `fleet serve --help` never reaches serve(), so with --help/-h on the
-	// command line it is treated like every other command: ONE line, on the
-	// stream that still works, and exit 1.
-	const isServe = argv[0] === "fleet" && argv[1] === "serve";
-	const asksForHelp = argv.includes("--help") || argv.includes("-h");
-	/** The first stream whose write failed: it decides the exit code, whatever the command's own verdict. */
-	let failed: "stdout" | "stderr" | null = null;
-	if (!isServe || asksForHelp) {
-		const watch = (stream: NodeJS.WriteStream, name: "stdout" | "stderr", other: NodeJS.WriteStream): void => {
-			stream.on("error", (error: NodeJS.ErrnoException) => {
-				if (failed !== null) return; // already reported — possibly INTO this stream
-				failed = name;
-				other.write(`bip85kms: error: cannot write to ${name} (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
-				process.exitCode = EXIT_FAILED;
-			});
-		};
-		watch(process.stdout, "stdout", process.stderr);
-		watch(process.stderr, "stderr", process.stdout);
-	}
+	// exit 1 by crash — unless someone listens. `fleet serve` (without
+	// --help) reports its own (serve.ts): it awaits the audit line and the
+	// response, and a failed write is a refusal. Its watcher stays silent —
+	// a usage error's message can still fail BEFORE serve() runs, and that
+	// must cost exit 1, never a stack trace. Every other invocation is told
+	// in ONE line where that cannot spoil data, and exits 1.
+	const failed = watchStreams(
+		process.stdout,
+		process.stderr,
+		() => {
+			process.exitCode = EXIT_FAILED;
+		},
+		!handlesOwnStreams(argv),
+	);
 	const io: CliIo = {
 		stdin: process.stdin,
 		stdinIsTTY: Boolean(process.stdin.isTTY),
@@ -669,7 +726,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	main(argv, io).then(
 		(code) => {
 			// A failed write outlives the command's own verdict.
-			process.exitCode = failed === null ? code : EXIT_FAILED;
+			process.exitCode = failed() === null ? code : EXIT_FAILED;
 			// Do not linger on a stdin that was never closed.
 			process.stdin.pause();
 		},
