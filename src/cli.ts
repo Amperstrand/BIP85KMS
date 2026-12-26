@@ -26,6 +26,7 @@ import {
 	FLEET_FIXED_PURPOSES,
 	FLEET_MAX_REQUEST_BYTES,
 	FLEET_SCHEME,
+	FLEET_WIFI_NAME_PATTERN,
 	FLEET_SEED_WORD_COUNTS,
 	FleetError,
 	fleetIndex,
@@ -127,7 +128,8 @@ Usage:
                        idx_bump is optional (0 or absent = no collision suffix).
                        Other keys in a line are ignored. "-" reads stdin.
   --wifi-net NAME     a Wi-Fi network name to check as wifi:<net>
-                       (repeatable, or comma-separated)
+                       (repeatable, or comma-separated; name each network
+                       ONCE — a network named twice is a usage error)
   --json              machine-readable summary on stdout
 
 Fails closed (exit 1, naming both identifiers and the purpose) when any two
@@ -349,6 +351,26 @@ function many(values: Map<string, string[] | true>, name: string): string[] {
 }
 
 /**
+ * The `--wifi-net` values: each a network name, each given ONCE. The list
+ * is explicit by design. A network named twice — `--wifi-net fleet
+ * --wifi-net fleet`, or `fleet,guest` and `guest` — is the same
+ * `wifi:<net>` purpose twice, and the collision test would pair every
+ * identifier WITH ITSELF and advise a suffix for each: advice that,
+ * followed, renames identifiers and moves every key of every device. So it
+ * is a usage error, settled before anything is read.
+ */
+function wifiNetsOption(values: Map<string, string[] | true>): string[] {
+	const nets = many(values, "wifi-net");
+	const seen = new Set<string>();
+	for (const net of nets) {
+		if (!FLEET_WIFI_NAME_PATTERN.test(net)) throw new UsageError(`--wifi-net ${JSON.stringify(net)}: a network name is [a-z0-9_-]{1,16}`);
+		if (seen.has(net)) throw new UsageError(`--wifi-net names ${JSON.stringify(net)} twice: name every Wi-Fi network once`);
+		seen.add(net);
+	}
+	return nets;
+}
+
+/**
  * `--expect-root`: the pinned fleet seed, as the BIP-32 master fingerprint
  * `fleet root` prints it. Exactly 8 hex digits in either case; returned in
  * the lower-case form the key sources report. Anything else is a usage error:
@@ -415,6 +437,7 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 	}
 	const ids = one(values, "ids");
 	if (ids === undefined) throw new UsageError("--ids is required (a JSON Lines file, or - for stdin)");
+	const wifiNets = wifiNetsOption(values);
 
 	const run = (text: string): number => {
 		const entries = [];
@@ -428,10 +451,6 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 				throw new Error(`ids line ${i + 1}: not valid JSON`);
 			}
 			entries.push(validateFleetIdRecord(record, i + 1));
-		}
-		const wifiNets = many(values, "wifi-net");
-		for (const net of wifiNets) {
-			if (!/^[a-z0-9_-]{1,16}$/.test(net)) throw new Error(`--wifi-net ${JSON.stringify(net)}: a network name is [a-z0-9_-]{1,16}`);
 		}
 		const purposes = defaultCheckPurposes(wifiNets);
 		validateCheckPurposes(purposes);
