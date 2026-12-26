@@ -85,6 +85,25 @@ describe("deriveFleet() asks a KeySource for bytes and nothing else", () => {
 		expect(closed()).toBe(0);
 	});
 
+	it("returns the response and NOTHING else: the key source's raw bytes are not in a production return value", async () => {
+		const { source } = recordingSource(TEST_MNEMONIC_12);
+		const result = await deriveFleet(source, request("mac:020000000002", ["root_pw", "nostr"]));
+		// no `trace` key at all — not even an empty one
+		expect(Object.keys(result)).toEqual(["response"]);
+		expect(JSON.stringify(result)).not.toMatch(/keyHex|"trace"/);
+		// … while a caller that asks explicitly gets it (the golden vectors)
+		const debug = await deriveFleet(recordingSource(TEST_MNEMONIC_12).source, request("mac:020000000002", ["root_pw", "nostr"]), {
+			trace: true,
+		});
+		expect(Object.keys(debug)).toEqual(["response", "trace"]);
+		expect(debug.trace.nostr.keyHex).toMatch(/^[0-9a-f]{64}$/);
+		// and it IS more than the response carries: the raw NIP-06 secret key (hex) and the
+		// second half of the BIP-85 entropy appear nowhere in the response.
+		const serialized = serializeFleetResponse(debug.response);
+		expect(serialized).not.toContain(debug.trace.nostr.keyHex);
+		expect(serialized).not.toContain(debug.trace.root_pw.keyHex.slice(64));
+	});
+
 	it("every purpose on BIP-85 uses a REGISTERED application; nostr uses NIP-06", () => {
 		for (const definition of FLEET_PURPOSES) {
 			if (definition.standard === "NIP-06") {

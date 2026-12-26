@@ -31,7 +31,7 @@ export type { AdaptedKey, FleetPurposeName, PurposeDefinition } from "./purposes
 export { parseFleetRequest, serializeFleetRequest } from "./request";
 export type { FleetRequest } from "./request";
 export { deriveFleet, serializeFleetResponse } from "./derive";
-export type { FleetDerivation, FleetResponse, FleetTraceEntry, FleetValue } from "./derive";
+export type { DeriveOptions, FleetDerivation, FleetDerivationWithTrace, FleetResponse, FleetTraceEntry, FleetValue } from "./derive";
 export { FLEET_SEED_WORD_COUNTS, fleetMasterFromSeedText, isPublishedTestMnemonic, PUBLISHED_TEST_MNEMONICS } from "./mnemonic";
 export { isKeySource, MasterKeySource } from "./source";
 export type { KeySource } from "./source";

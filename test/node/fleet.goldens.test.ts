@@ -25,7 +25,9 @@ const GOLDENS_URL = new URL("../goldens/fleet-conwrt-bip85-v1.json", import.meta
 async function derive(vector: Vector): Promise<{ response: ReturnType<typeof JSON.stringify>; trace: unknown }> {
 	const source = MasterKeySource.fromMnemonic(goldens.seed.mnemonic);
 	try {
-		const { response, trace } = await deriveFleet(source, parseFleetRequest(JSON.stringify(vector.request)));
+		// The trace is raw key material in hex: it exists only for callers that
+		// ask — the golden vectors (public, from the published test mnemonic).
+		const { response, trace } = await deriveFleet(source, parseFleetRequest(JSON.stringify(vector.request)), { trace: true });
 		return { response: serializeFleetResponse(response), trace };
 	} finally {
 		source.close();
