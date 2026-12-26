@@ -1,0 +1,204 @@
+{
+	"_notice": {
+		"purpose": "Official BIP-85 test vectors, transcribed mechanically by scripts/extract-bip85-vectors.mjs. Do not edit by hand.",
+		"source": "https://github.com/bitcoin/bips/blob/master/bip-0085.mediawiki",
+		"source_commit": "8a959f1c18583398b56f5e727c26ce2d2619020e",
+		"source_version": "2.1.1",
+		"source_status": "Deployed",
+		"retrieved": "2026-12-25",
+		"snapshot": "test/vectors/bip-0085.mediawiki (unmodified copy of the source at source_commit)",
+		"authors": "Ethan Kosakovsky <ethankosakovsky@protonmail.com>",
+		"license": "BSD-2-Clause OR OPUBL-1.0",
+		"license_note": "BIP-85 is dual-licensed by its authors under the Open Publication License and the BSD 2-clause license; this file redistributes the vector data under the BSD-2-Clause option. See test/vectors/README.md.",
+		"fields": {
+			"master_xprv": "The BIP-32 master root key every vector starts from (published test data, not a secret).",
+			"app": "Application number: second segment of the path. 0 is NOT an application: it is the path of the spec's own raw test cases (Test cases 1-2 and the DRNG vector).",
+			"params": "Path segments after m/83696968'/{app}', in order; the last one is the index. Every segment is hardened.",
+			"derived_key": "Private key k of the derived child, as the spec prints it.",
+			"derived_entropy": "HMAC-SHA512(key='bip-entropy-from-k', msg=k) as the spec prints it: 64 bytes, or truncated to what the application consumes (BIP39, HD-Seed WIF, HEX).",
+			"drng_80_bytes": "BIP85-DRNG-SHAKE256 seeded with derived_entropy, first 80 bytes."
+		}
+	},
+	"master_xprv": "xprv9s21ZrQH143K2LBWUUQRFXhucrQqBpKdRRxNVq2zBqsx8HVqFk2uYo8kmbaLLHRdqtQpUm98uKfu3vca1LqdGhUtyoFnCNkfmXRyPXLjbKb",
+	"vectors": [
+		{
+			"name": "Test case 1",
+			"application": "Test vectors",
+			"path": "m/83696968'/0'/0'",
+			"app": 0,
+			"params": [
+				0
+			],
+			"derived_key": "cca20ccb0e9a90feb0912870c3323b24874b0ca3d8018c4b96d0b97c0e82ded0",
+			"derived_entropy": "efecfbccffea313214232d29e71563d941229afb4338c21f9517c41aaa0d16f00b83d2a09ef747e7a64e8e2bd5a14869e693da66ce94ac2da570ab7ee48618f7"
+		},
+		{
+			"name": "Test case 2",
+			"application": "Test vectors",
+			"path": "m/83696968'/0'/1'",
+			"app": 0,
+			"params": [
+				1
+			],
+			"derived_key": "503776919131758bb7de7beb6c0ae24894f4ec042c26032890c29359216e21ba",
+			"derived_entropy": "70c6e3e8ebee8dc4c0dbba66076819bb8c09672527c4277ca8729532ad711872218f826919f6b67218adde99018a6df9095ab2b58d803b5b93ec9802085a690e"
+		},
+		{
+			"name": "BIP85-DRNG-SHAKE256",
+			"application": "BIP85-DRNG",
+			"path": "m/83696968'/0'/0'",
+			"app": 0,
+			"params": [
+				0
+			],
+			"derived_key": "cca20ccb0e9a90feb0912870c3323b24874b0ca3d8018c4b96d0b97c0e82ded0",
+			"derived_entropy": "efecfbccffea313214232d29e71563d941229afb4338c21f9517c41aaa0d16f00b83d2a09ef747e7a64e8e2bd5a14869e693da66ce94ac2da570ab7ee48618f7",
+			"drng_80_bytes": "b78b1ee6b345eae6836c2d53d33c64cdaf9a696487be81b03e822dc84b3f1cd883d7559e53d175f243e4c349e822a957bbff9224bc5dde9492ef54e8a439f6bc8c7355b87a925a37ee405a7502991111"
+		},
+		{
+			"name": "12 English words",
+			"application": "BIP39",
+			"path": "m/83696968'/39'/0'/12'/0'",
+			"app": 39,
+			"params": [
+				0,
+				12,
+				0
+			],
+			"derived_entropy": "6250b68daf746d12a24d58b4787a714b",
+			"bip39_mnemonic": "girl mad pet galaxy egg matter matrix prison refuse sense ordinary nose"
+		},
+		{
+			"name": "18 English words",
+			"application": "BIP39",
+			"path": "m/83696968'/39'/0'/18'/0'",
+			"app": 39,
+			"params": [
+				0,
+				18,
+				0
+			],
+			"derived_entropy": "938033ed8b12698449d4bbca3c853c66b293ea1b1ce9d9dc",
+			"bip39_mnemonic": "near account window bike charge season chef number sketch tomorrow excuse sniff circle vital hockey outdoor supply token"
+		},
+		{
+			"name": "24 English words",
+			"application": "BIP39",
+			"path": "m/83696968'/39'/0'/24'/0'",
+			"app": 39,
+			"params": [
+				0,
+				24,
+				0
+			],
+			"derived_entropy": "ae131e2312cdc61331542efe0d1077bac5ea803adf24b313a4f0e48e9c51f37f",
+			"bip39_mnemonic": "puppy ocean match cereal symbol another shed magic wrap hammer bulb intact gadget divorce twin tonight reason outdoor destroy simple truth cigar social volcano"
+		},
+		{
+			"name": "HD-Seed WIF",
+			"application": "HD-Seed WIF",
+			"path": "m/83696968'/2'/0'",
+			"app": 2,
+			"params": [
+				0
+			],
+			"derived_entropy": "7040bb53104f27367f317558e78a994ada7296c6fde36a364e5baf206e502bb1",
+			"wif": "Kzyv4uF39d4Jrw2W7UryTHwZr1zQVNk4dAFyqE6BuMrMh1Za7uhp"
+		},
+		{
+			"name": "XPRV",
+			"application": "XPRV",
+			"path": "m/83696968'/32'/0'",
+			"app": 32,
+			"params": [
+				0
+			],
+			"derived_entropy": "ead0b33988a616cf6a497f1c169d9e92562604e38305ccd3fc96f2252c177682",
+			"xprv": "xprv9s21ZrQH143K2srSbCSg4m4kLvPMzcWydgmKEnMmoZUurYuBuYG46c6P71UGXMzmriLzCCBvKQWBUv3vPB3m1SATMhp3uEjXHJ42jFg7myX"
+		},
+		{
+			"name": "HEX",
+			"application": "HEX",
+			"path": "m/83696968'/128169'/64'/0'",
+			"app": 128169,
+			"params": [
+				64,
+				0
+			],
+			"derived_entropy": "492db4698cf3b73a5a24998aa3e9d7fa96275d85724a91e71aa2d645442f878555d078fd1f1f67e368976f04137b1f7a0d19232136ca50c44614af72b5582a5c"
+		},
+		{
+			"name": "PWD BASE64",
+			"application": "PWD BASE64",
+			"path": "m/83696968'/707764'/21'/0'",
+			"app": 707764,
+			"params": [
+				21,
+				0
+			],
+			"derived_entropy": "74a2e87a9ba0cdd549bdd2f9ea880d554c6c355b08ed25088cfa88f3f1c4f74632b652fd4a8f5fda43074c6f6964a3753b08bb5210c8f5e75c07a4c2a20bf6e9",
+			"pwd": "dKLoepugzdVJvdL56ogNV"
+		},
+		{
+			"name": "PWD BASE85",
+			"application": "PWD BASE85",
+			"path": "m/83696968'/707785'/12'/0'",
+			"app": 707785,
+			"params": [
+				12,
+				0
+			],
+			"derived_entropy": "f7cfe56f63dca2490f65fcbf9ee63dcd85d18f751b6b5e1c1b8733af6459c904a75e82b4a22efff9b9e69de2144b293aa8714319a054b6cb55826a8e51425209",
+			"pwd": "_s`{TW89)i4`"
+		},
+		{
+			"name": "DICE",
+			"application": "DICE",
+			"path": "m/83696968'/89101'/6'/10'/0'",
+			"app": 89101,
+			"params": [
+				6,
+				10,
+				0
+			],
+			"derived_entropy": "5e41f8f5d5d9ac09a20b8a5797a3172b28c806aead00d27e36609e2dd116a59176a738804236586f668da8a51b90c708a4226d7f92259c69f64c51124b6f6cd2",
+			"rolls": "1,0,0,2,0,1,5,5,2,4"
+		},
+		{
+			"name": "identity=1, account_index=1",
+			"application": "Nostr",
+			"path": "m/83696968'/128002'/1'/1'",
+			"app": 128002,
+			"params": [
+				1,
+				1
+			],
+			"derived_entropy": "ff6eb0fcdf1ef87a2a06b0d7884d495b486d0faa210e9f80f23fd649d6e114d27873d12f3b57c469f684e4dc9f4abf10beeacb59b385fde8e33f1947bc5c6c17",
+			"nsec": "nsec1lahtplxlrmu852sxkrtcsn2ftdyx6ra2yy8flq8j8ltyn4hpznfq23uvqz"
+		},
+		{
+			"name": "identity=1, account_index=2",
+			"application": "Nostr",
+			"path": "m/83696968'/128002'/1'/2'",
+			"app": 128002,
+			"params": [
+				1,
+				2
+			],
+			"derived_entropy": "917628689652288f6983c8a01db516d0697d5198dcf9de9010597f5e322fba6e435a731d85fbcc5768c06ff95ff34bf577f63f415cb170473659753acf14722d",
+			"nsec": "nsec1j9mzs6yk2g5g76vrezspmdgk6p5h65vcmnuaayqst9l4uv30hfhqje0jyh"
+		},
+		{
+			"name": "identity=2, account_index=1",
+			"application": "Nostr",
+			"path": "m/83696968'/128002'/2'/1'",
+			"app": 128002,
+			"params": [
+				2,
+				1
+			],
+			"derived_entropy": "fa2e784291b1fd347ba3624672e3090cb2cee34b8567180336e3aa290d02715b8f4b18f02f07cb2aa3023afd34735282cc6594370f47e6e1fa48d8d0dda93096",
+			"nsec": "nsec1lgh8ss53k87ng7arvfr89ccfpjevac6ts4n3sqekuw4zjrgzw9dsq3uelh"
+		}
+	]
+}

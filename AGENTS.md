@@ -13,4 +13,9 @@
 4. When planning features/deployments, budget log volume explicitly: estimated events/month ≈ requests/month × log lines/request × sampling rate, checked against the 20M account-wide free tier.
 5. After any deploy that touches logging, check Workers & Pages → Observability and the billing usage page; budget alerts are configured on the account.
 
-Workers deployed from this repo: bip85kms
+Workers deployed from this repo: **none**. The Cloudflare Worker, the browser demo
+and their deploy workflows were removed in the standards-aligned rewrite (2026-12-25; see
+docs/STANDARDS-ALIGNMENT.md §6) — access to the KMS is an SSH forced command now, and the
+fleet seed is deliberately never hosted in a Worker. The worker deployed from an earlier
+revision of this repository is not changed by that removal: deleting that deployment is the
+owner's call. The observability rules above remain the house policy for any Worker.

@@ -2,30 +2,33 @@
   "name": "bip85kms",
   "version": "0.0.0",
   "private": true,
+  "description": "Stateless deterministic key derivation: BIP-39 mnemonic -> BIP-32 -> BIP-85 / NIP-06, purpose + identifier -> key, no database of keys",
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "deploy": "wrangler deploy",
-    "dev": "wrangler dev",
-    "start": "wrangler dev",
-    "test": "node scripts/check-web-bundle.mjs && vitest run",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "test:reference": "python3 python/test_reference.py",
+    "check": "npm run typecheck && npm test && npm run test:reference",
     "cli": "tsx src/cli.ts",
     "build:cli": "esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.js",
-    "build:web": "esbuild web/app.ts --bundle --format=esm --outfile=web/dist/app.js",
-    "cf-typegen": "wrangler types"
+    "goldens:fleet": "tsx scripts/generate-fleet-goldens.ts",
+    "vectors:extract": "node scripts/extract-bip85-vectors.mjs"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.7.5",
-    "@cloudflare/workers-types": "^4.20250319.0",
+    "@types/node": "^22.20.8",
     "esbuild": "^0.24.2",
     "tsx": "^4.19.2",
     "typescript": "^5.5.2",
-    "vitest": "~3.0.7",
-    "wrangler": "^4.2.0"
+    "vitest": "~3.0.7"
   },
   "dependencies": {
     "@noble/curves": "^1.8.2",
     "@noble/hashes": "^1.7.1",
+    "@scure/base": "^1.2.4",
     "@scure/bip32": "^1.6.2",
     "@scure/bip39": "^1.5.4",
     "bech32": "^2.0.0"

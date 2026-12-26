@@ -16,13 +16,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      # vitest: the official BIP-85 and NIP-06 vectors, the fleet goldens, the CLI.
       - run: npm test
 
-  python-check:
+  python-reference:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m py_compile python/cli.py
+      # The standard-library-only Python reference against the same vectors:
+      # BIP-39 (24), BIP-85 (15 official), fleet goldens (4).
+      - run: python3 -B python/test_reference.py
