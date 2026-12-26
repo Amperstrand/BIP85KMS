@@ -158,6 +158,8 @@ export class SeedFileSource implements KeySource {
 	readonly kind = "seed-file";
 	/** Word count of the mnemonic — not secret. */
 	readonly wordCount: number;
+	/** The BIP-32 master fingerprint — public information (src/fleet/root.ts). */
+	readonly rootFingerprint: string;
 	#inner: MasterKeySource | null;
 
 	constructor(path: string, options: SeedFileOptions = {}) {
@@ -170,6 +172,7 @@ export class SeedFileSource implements KeySource {
 		}
 		this.wordCount = wordCountOf(text);
 		this.#inner = new MasterKeySource(fleetMasterFromSeedText(text));
+		this.rootFingerprint = this.#inner.rootFingerprint;
 	}
 
 	async bip85Entropy(app: number, params: readonly number[]): Promise<Uint8Array> {

@@ -88,6 +88,8 @@ export type FleetErrorCode =
 	| "BAD_PUBLIC_ONLY"
 	| "BAD_SEED"
 	| "BAD_SOURCE"
+	| "BAD_ROOT"
+	| "ROOT_MISMATCH"
 	| "INSECURE_SEED_FILE"
 	| "SEED_FILE_UNREADABLE";
 

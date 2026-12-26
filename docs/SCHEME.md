@@ -35,6 +35,9 @@ two operations, both asynchronous because a hardware or network signer is:
 | `bip85Entropy(app, params)`          | the 64 bytes of BIP-85 entropy at `m/83696968'/{app}'/…`           |
 | `nip06SecretKey(account)`            | the 32-byte secp256k1 private key at `m/44'/1237'/{account}'/0/0`   |
 
+and one public attribute, `rootFingerprint`: the BIP-32 master fingerprint
+of the key the source holds (below).
+
 `app` must be an application number registered in the BIP-85 spec; every path
 segment is hardened. The only source implemented is the **seed file**
 (`src/fleet/node/seed-file-source.ts`); one backed by the Amperstrand signer
@@ -46,6 +49,31 @@ A seed file is a regular file (no symlink), owned by the running uid, mode
 between words is free). `--allow-insecure-seed-file` relaxes the checks for
 tests and always prints a warning. The seed is never read from an environment
 variable and there is no mnemonic argument.
+
+### The seed is pinned by its master fingerprint
+
+A BIP-39 checksum proves a mnemonic is well-formed, not that it is the right
+one. A wrong-but-valid seed file derives a different key for every purpose of
+every identifier, silently. A deployment therefore names its fleet seed by
+the **BIP-32 master fingerprint**:
+
+    root = HASH160( compressed master public key )[0..4]        8 lower-case hex
+
+HASH160 is RIPEMD-160 over SHA-256. The fingerprint is public information:
+it identifies a seed and derives nothing from it, so it is printed, recorded
+and logged. `fleet root` prints it; record it with the paper backup when the
+fleet seed is created.
+
+`--expect-root <8 hex>` (on `fleet root`, `fleet derive` and `fleet serve`)
+pins it. A source whose fingerprint differs is refused with `ROOT_MISMATCH`
+— on `fleet serve` before stdin is read — and nothing is derived. A source
+that does not report a well-formed fingerprint is refused with `BAD_ROOT`,
+pinned or not. The refusal names both fingerprints and never a secret.
+
+The fingerprint is computed independently of this implementation by the
+Python reference, and anchored to the BIP-32 text itself: a serialized
+extended key records its *parent's* fingerprint, so the `m/0'` xprv of the
+spec's test vector 1 states that vector's master fingerprint.
 
 ## 2. Identifiers  (CONVENTION)
 
@@ -195,6 +223,7 @@ when `public_only` is true) and `public` (`null` when the purpose has none).
 |----------------|----------------|-----------------------------------------------------------------|
 | `fleet index`  | no             | prints the index of a purpose and an identifier                |
 | `fleet check`  | no             | the collision test of §4                                        |
+| `fleet root`   | yes            | prints the seed's master fingerprint; derives nothing; honours `--expect-root` |
 | `fleet derive` | yes            | one request from a file or stdin → the response on stdout      |
 | `fleet serve`  | yes            | the forced-command mode: one request on stdin, one audit line   |
 
@@ -207,22 +236,27 @@ Exit codes: `0` success, `1` refused or failed, `2` usage error.
 One process serves one request: stdin → exactly one request (≤ 4096 bytes,
 then EOF, within 10 s); stdout → the response, one line; exit `0` on success,
 `1` with a one-line message on stderr otherwise. The seed is checked before
-stdin is touched, so a misconfigured KMS refuses without a client. No prompts,
-no network, no state: sshd is the authenticator and deleting the line is the
+stdin is touched, so a misconfigured KMS refuses without a client — including
+a seed that is not the pinned one (`--expect-root`, §1). No prompts, no
+network, no state: sshd is the authenticator and deleting the line is the
 revocation.
 
 Exactly one **audit line** is written — never a value:
 
-    bip85kms-fleet-audit v=1 ts=<UTC ISO-8601> key=<fingerprint|-> from=<addr:port|-> event=derive result=<ok|refused> [reason=<kebab>] [source=<kind>] [id=<id|->] [purposes=<csv|->] [public_only=<bool|->]
+    bip85kms-fleet-audit v=1 ts=<UTC ISO-8601> key=<fingerprint|-> from=<addr:port|-> root=<master fingerprint|-> event=derive result=<ok|refused> [reason=<kebab>] [source=<kind>] [id=<id|->] [purposes=<csv|->] [public_only=<bool|->]
 
 * `key` is the `ssh-keygen -l` fingerprint of the key that authenticated,
   computed from the key itself in the file sshd names in `SSH_USER_AUTH`. That
   needs `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
 * `from` is the client address of `SSH_CONNECTION`.
+* `root` is the master fingerprint of the seed that answered (§1). It is `-`
+  exactly when no key source was opened — which is to say nothing was derived.
+  On a pin mismatch it is the fingerprint of the seed that was *found*.
 * Fields that would echo a refused request hold `-` unless the value passes
   its grammar on its own.
 * `reason` appears on refusals only (`empty`, `unknown-scheme`,
-  `too-large`, `stdin-timeout`, `insecure-seed-file`, …).
+  `too-large`, `stdin-timeout`, `insecure-seed-file`, `root-mismatch`,
+  `bad-root`, …).
 
 **Where the audit line goes.** By default to stderr — which sshd forwards to
 the *client*. A deployment that needs a server-side audit trail passes

@@ -4,12 +4,15 @@
  *
  *   bip85kms fleet index  --purpose <purpose> --id <id> [--json]
  *   bip85kms fleet check  --ids <file|-> [--wifi-net <name>]... [--json]
+ *   bip85kms fleet root   [--seed-file <path>] [--expect-root <8 hex>] [--json]
  *   bip85kms fleet derive --seed-file <path> --request <file|->
- *                          [--allow-insecure-seed-file]
+ *                          [--allow-insecure-seed-file] [--expect-root <8 hex>]
  *   bip85kms fleet serve  [--seed-file <path>] [--allow-insecure-seed-file]
- *                          [--audit-file <path>]
+ *                          [--audit-file <path>] [--expect-root <8 hex>]
  *
  * Exit codes: 0 success · 1 refused or failed · 2 usage error.
+ * `--expect-root` pins the fleet seed by its BIP-32 master fingerprint
+ * (public information): a seed file with another fingerprint derives nothing.
  * Nothing here talks to the network, and nothing prompts.
  */
 
@@ -19,23 +22,26 @@ import type { Readable } from "node:stream";
 import {
 	checkFleetIds,
 	defaultCheckPurposes,
+	EXPECTED_ROOT_PATTERN,
 	FLEET_FIXED_PURPOSES,
 	FLEET_MAX_REQUEST_BYTES,
 	FLEET_SCHEME,
 	FLEET_SEED_WORD_COUNTS,
 	FleetError,
 	fleetIndex,
+	normalizeRoot,
 	parseFleetRequest,
 	purposeFamilyLabel,
 	serializeFleetResponse,
 	validateCheckPurposes,
 	validateFleetIdRecord,
 } from "./fleet";
+import { checkedRoot } from "./fleet/root";
 import { deriveFleet } from "./fleet/derive";
 import { purposeDefinition } from "./fleet/purposes";
 import { isFleetId, isFleetPurpose } from "./fleet/scheme";
 import { MAX_SEED_FILE_BYTES, openSeedFileSource } from "./fleet/node/seed-file-source";
-import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, readAllInput, serve } from "./fleet/node/serve";
+import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, readAllInput, serve, type ServeOptions } from "./fleet/node/serve";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILED = 1;
@@ -79,10 +85,11 @@ export const HELP = `bip85kms — stateless deterministic key derivation
 Usage:
   bip85kms fleet index  --purpose <purpose> --id <id> [--json]
   bip85kms fleet check  --ids <file|-> [--wifi-net <name>]... [--json]
-  bip85kms fleet derive --seed-file <path> --request <file|->
+  bip85kms fleet root   [--seed-file <path>] [--expect-root <8 hex>] [--json]
+  bip85kms fleet derive --seed-file <path> --request <file|-> [--expect-root <8 hex>]
                          [--allow-insecure-seed-file]
-  bip85kms fleet serve  [--seed-file <path>] [--allow-insecure-seed-file]
-                         [--audit-file <path>]
+  bip85kms fleet serve  [--seed-file <path>] [--audit-file <path>] [--expect-root <8 hex>]
+                         [--allow-insecure-seed-file]
   bip85kms help [fleet <command>]
 
 Scheme ${FLEET_SCHEME}
@@ -93,6 +100,10 @@ ${STANDARD_AND_CONVENTION}
 
 Purposes (idx = the index of the purpose and identifier)
 ${PURPOSE_TABLE.map(([name, standard, path, output]) => `  ${name.padEnd(14)} ${standard.padEnd(22)} ${path.padEnd(34)} ${output}`).join("\n")}
+
+The seed is pinned by its BIP-32 master fingerprint (public information, 8 hex;
+"bip85kms fleet root" prints it): with --expect-root, a seed file with another
+fingerprint derives nothing.
 
 Exit codes: 0 success, 1 refused or failed, 2 usage error.`;
 
@@ -146,7 +157,7 @@ ${STANDARD_AND_CONVENTION}`;
 const HELP_DERIVE = `bip85kms fleet derive — derive values for one request (offline)
 
 Usage:
-  bip85kms fleet derive --seed-file <path> --request <file|->
+  bip85kms fleet derive --seed-file <path> --request <file|-> [--expect-root <8 hex>]
                          [--allow-insecure-seed-file]
 
   --seed-file PATH    the BIP-39 mnemonic (${WORD_COUNTS} English words,
@@ -156,6 +167,10 @@ Usage:
   --request FILE|-    one JSON request (${FLEET_MAX_REQUEST_BYTES} bytes at most) from a file or stdin:
                          {"scheme":"${FLEET_SCHEME}","id":"mac:001122334455",
                           "purposes":["root_pw","wifi:fleet"],"public_only":false}
+  --expect-root 8HEX  the BIP-32 master fingerprint of the fleet seed, as
+                        "bip85kms fleet root" prints it (public, not secret).
+                        A seed with another fingerprint is refused (exit 1)
+                        before the request is read: nothing is derived.
   --allow-insecure-seed-file
                        tests only: relaxes the seed file checks, with a warning
 
@@ -169,16 +184,21 @@ ${STANDARD_AND_CONVENTION}`;
 const HELP_SERVE = `bip85kms fleet serve — forced-command mode (one request per process)
 
 Usage:
-  bip85kms fleet serve [--seed-file <path>] [--allow-insecure-seed-file]
-                       [--audit-file <path>]
+  bip85kms fleet serve [--seed-file <path>] [--audit-file <path>] [--expect-root <8 hex>]
+                       [--allow-insecure-seed-file]
 
   --seed-file PATH    default ${DEFAULT_SEED_FILE}
   --audit-file PATH   append the audit line to this file instead of stderr
+  --expect-root 8HEX  the BIP-32 master fingerprint of the fleet seed, as
+                        "bip85kms fleet root" prints it (public, not secret).
+                        A seed with another fingerprint is refused (exit 1)
+                        before stdin is read: nothing is derived.
 
 Reads exactly ONE request (at most ${FLEET_MAX_REQUEST_BYTES} bytes) from stdin,
 writes ONE audit line (UTC time, caller key fingerprint, client address,
-id, purposes, public_only — never a value), writes the response JSON to
-stdout, exits non-zero with a one-line message on stderr otherwise.
+the seed's master fingerprint, id, purposes, public_only — never a value),
+writes the response JSON to stdout, exits non-zero with a one-line message
+on stderr otherwise.
 No prompts, no network, no state.
 
 authorized_keys line (sshd is the authenticator and the revocation point):
@@ -191,9 +211,38 @@ The caller's key fingerprint needs "ExposeAuthInfo yes" in sshd_config.
 Threat model: whoever holds that client key can pull ANY identifier's secrets.
 ${STANDARD_AND_CONVENTION}`;
 
+const HELP_ROOT = `bip85kms fleet root — the BIP-32 master fingerprint of the seed file
+
+Usage:
+  bip85kms fleet root [--seed-file <path>] [--allow-insecure-seed-file]
+                       [--expect-root <8 hex>] [--json]
+
+  --seed-file PATH    default ${DEFAULT_SEED_FILE}
+  --expect-root 8HEX  refuse (exit 1) unless the seed's fingerprint is this one
+  --json              {"scheme":…,"root":…,"words":…} instead of the bare fingerprint
+
+Prints the first four bytes of HASH160 of the seed's BIP-32 master PUBLIC key.
+It identifies the seed and derives nothing, so it is safe to record. Note it
+when the fleet seed is created (in the private registry, next to the paper
+backup) and pin it everywhere the seed is used:
+
+  bip85kms fleet root   --seed-file <seed> --expect-root <fingerprint>   # restore drill
+  bip85kms fleet derive --seed-file <seed> --expect-root <fingerprint> …
+  bip85kms fleet serve  --seed-file <seed> --expect-root <fingerprint>   # forced command
+
+Why: a BIP-39 checksum proves a seed is WELL-FORMED, not that it is the right
+one. A wrong-but-valid seed file (another file; a mistyped word — 1 in 16 for
+12 words, 1 in 256 for 24) derives a whole different key set with no symptom,
+and every device would get passwords nobody can reproduce from the backup.
+
+Derives nothing and reads no stdin; the seed file is read under the same
+rules as the other commands.
+${STANDARD_AND_CONVENTION}`;
+
 const HELP_BY_COMMAND: Record<string, string> = {
 	index: HELP_INDEX,
 	check: HELP_CHECK,
+	root: HELP_ROOT,
 	derive: HELP_DERIVE,
 	serve: HELP_SERVE,
 };
@@ -293,6 +342,21 @@ function one(values: Map<string, string[] | true>, name: string): string | undef
 function many(values: Map<string, string[] | true>, name: string): string[] {
 	const value = values.get(name);
 	return Array.isArray(value) ? value.flatMap((entry) => entry.split(",")).map((entry) => entry.trim()).filter(Boolean) : [];
+}
+
+/**
+ * `--expect-root`: the pinned fleet seed, as the BIP-32 master fingerprint
+ * `fleet root` prints it. Exactly 8 hex digits in either case; returned in
+ * the lower-case form the key sources report. Anything else is a usage error:
+ * a pin that is not well-formed must not silently match or miss.
+ */
+function expectRootOption(values: Map<string, string[] | true>): string | undefined {
+	const value = one(values, "expect-root");
+	if (value === undefined) return undefined;
+	if (!EXPECTED_ROOT_PATTERN.test(value)) {
+		throw new UsageError('--expect-root must be exactly 8 hex digits: the BIP-32 master fingerprint of the fleet seed, as "bip85kms fleet root" prints it');
+	}
+	return normalizeRoot(value);
 }
 
 // --- commands ----------------------------------------------------------------
@@ -404,10 +468,37 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 	return Promise.resolve(run(new TextDecoder("utf-8", { fatal: true }).decode(readBoundedFile(ids, MAX_IDS_BYTES))));
 }
 
+/** `fleet root`: print the seed's master fingerprint; derive nothing. Honours the pin. */
+function cmdFleetRoot(args: readonly string[], io: CliIo): number {
+	const { values, help } = parseFlags(args, {
+		"seed-file": { kind: "value" },
+		"allow-insecure-seed-file": { kind: "boolean" },
+		"expect-root": { kind: "value" },
+		json: { kind: "boolean" },
+	});
+	if (help) {
+		io.stdout.write(`${HELP_ROOT}\n`);
+		return EXIT_OK;
+	}
+	const expectRoot = expectRootOption(values);
+	const seedFile = one(values, "seed-file") ?? DEFAULT_SEED_FILE;
+	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
+	const source = openSeedFileSource(seedFile, { allowInsecure: values.has("allow-insecure-seed-file"), warn });
+	try {
+		// Throws ROOT_MISMATCH (exit 1) when the seed is not the pinned one.
+		const root = checkedRoot(source, expectRoot);
+		io.stdout.write(values.has("json") ? `${JSON.stringify({ scheme: FLEET_SCHEME, root, words: source.wordCount })}\n` : `${root}\n`);
+		return EXIT_OK;
+	} finally {
+		source.close();
+	}
+}
+
 async function cmdFleetDerive(args: readonly string[], io: CliIo): Promise<number> {
 	const { values, help } = parseFlags(args, {
 		"seed-file": { kind: "value" },
 		request: { kind: "value" },
+		"expect-root": { kind: "value" },
 		"allow-insecure-seed-file": { kind: "boolean" },
 	});
 	if (help) {
@@ -418,12 +509,16 @@ async function cmdFleetDerive(args: readonly string[], io: CliIo): Promise<numbe
 	const request = one(values, "request");
 	if (seedFile === undefined) throw new UsageError("--seed-file is required");
 	if (request === undefined) throw new UsageError("--request is required (a file, or - for stdin)");
+	const expectRoot = expectRootOption(values);
 
 	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
 	// The seed source is opened first (a misconfigured seed is the operator's
 	// problem), closed last, and is the only thing that ever reads the seed.
 	const source = openSeedFileSource(seedFile, { allowInsecure: values.has("allow-insecure-seed-file"), warn });
 	try {
+		// Its identity comes next, before the request is even read: a seed that
+		// is not the pinned fleet seed derives nothing.
+		checkedRoot(source, expectRoot);
 		const bytes = request === "-" ? await readBoundedStdin(io, FLEET_MAX_REQUEST_BYTES) : readBoundedFile(request, FLEET_MAX_REQUEST_BYTES);
 		const parsed = parseFleetRequest(bytes);
 		const { response } = await deriveFleet(source, parsed);
@@ -439,6 +534,7 @@ async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number
 		"seed-file": { kind: "value" },
 		"allow-insecure-seed-file": { kind: "boolean" },
 		"audit-file": { kind: "value" },
+		"expect-root": { kind: "value" },
 	});
 	if (help) {
 		io.stdout.write(`${HELP_SERVE}\n`);
@@ -446,15 +542,14 @@ async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number
 	}
 	const seedFile = one(values, "seed-file") ?? DEFAULT_SEED_FILE;
 	const auditFile = one(values, "audit-file");
+	const expectRoot = expectRootOption(values);
 	const allowInsecure = values.has("allow-insecure-seed-file");
+	const options: ServeOptions = {
+		...(auditFile === undefined ? {} : { auditFile }),
+		...(expectRoot === undefined ? {} : { expectRoot }),
+	};
 	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
-	return (
-		await serve(
-			() => openSeedFileSource(seedFile, { allowInsecure, warn }),
-			{ ...io, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS },
-			auditFile === undefined ? {} : { auditFile },
-		)
-	).exitCode;
+	return (await serve(() => openSeedFileSource(seedFile, { allowInsecure, warn }), { ...io, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS }, options)).exitCode;
 }
 
 /** The CLI, with its I/O injected for tests. Returns the process exit code. */
@@ -482,6 +577,8 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
 					return cmdFleetIndex(rest, io);
 				case "check":
 					return await cmdFleetCheck(rest, io);
+				case "root":
+					return cmdFleetRoot(rest, io);
 				case "derive":
 					return await cmdFleetDerive(rest, io);
 				case "serve":

@@ -20,7 +20,7 @@ import { parseFleetRequest } from "../../src/fleet/request";
 import { isKeySource, MasterKeySource, type KeySource } from "../../src/fleet/source";
 import { deriveNip06 } from "../../src/keys/nip06";
 import { secp256k1SecretKeyIsValid } from "../../src/keys/secp256k1";
-import { TEST_MNEMONIC_12 } from "./helpers";
+import { TEST_MNEMONIC_12, TEST_ROOT_12 } from "./helpers";
 
 type Call = { op: "bip85"; app: number; params: number[] } | { op: "nip06"; account: number };
 
@@ -31,6 +31,8 @@ function recordingSource(mnemonic: string): { source: KeySource; calls: Call[]; 
 	let closed = 0;
 	const source: KeySource = {
 		kind: "fake",
+		// A source states the root of the key it holds — here the published test mnemonic's.
+		rootFingerprint: inner.rootFingerprint,
 		bip85Entropy: (app, params) => {
 			calls.push({ op: "bip85", app, params: [...params] });
 			return inner.bip85Entropy(app, params);
@@ -103,6 +105,7 @@ describe("a key source is a trust boundary: what it returns is checked before it
 	// The answers are deliberately untyped: the point is that deriveFleet() checks them.
 	const fake = (bip85: () => Promise<unknown>, nip06: () => Promise<unknown> = async () => new Uint8Array(32)): KeySource => ({
 		kind: "fake",
+		rootFingerprint: "00000000",
 		bip85Entropy: bip85 as KeySource["bip85Entropy"],
 		nip06SecretKey: nip06 as KeySource["nip06SecretKey"],
 		close() {},
@@ -131,8 +134,10 @@ describe("a key source is a trust boundary: what it returns is checked before it
 		await expect(deriveFleet(source, request("mac:020000000001", ["root_pw"]))).rejects.toThrow("device busy");
 	});
 
-	it("isKeySource() is true only for an object with the three members", () => {
-		expect(isKeySource({ kind: "x", bip85Entropy() {}, nip06SecretKey() {}, close() {} })).toBe(true);
+	it("isKeySource() is true only for an object with the four members — a source must state its root", () => {
+		expect(isKeySource({ kind: "x", rootFingerprint: "00000000", bip85Entropy() {}, nip06SecretKey() {}, close() {} })).toBe(true);
+		expect(isKeySource({ kind: "x", bip85Entropy() {}, nip06SecretKey() {}, close() {} })).toBe(false); // no root stated
+		expect(isKeySource({ kind: "x", rootFingerprint: "", bip85Entropy() {}, nip06SecretKey() {}, close() {} })).toBe(false);
 		expect(isKeySource({ kind: "x" })).toBe(false);
 		expect(isKeySource(null)).toBe(false);
 		expect(isKeySource(MasterKeySource.fromMnemonic(TEST_MNEMONIC_12))).toBe(true);
@@ -177,6 +182,13 @@ describe("MasterKeySource — the in-process source over a BIP-32 master key", (
 
 	it("needs a PRIVATE master key", () => {
 		expect(() => new MasterKeySource(HDKey.fromExtendedKey(master.publicExtendedKey))).toThrow(/PRIVATE/);
+	});
+
+	it("states the master fingerprint of its key, and keeps stating it after close() (it is public information)", () => {
+		const source = MasterKeySource.fromMnemonic(TEST_MNEMONIC_12);
+		expect(source.rootFingerprint).toBe(TEST_ROOT_12);
+		source.close();
+		expect(source.rootFingerprint).toBe(TEST_ROOT_12);
 	});
 });
 

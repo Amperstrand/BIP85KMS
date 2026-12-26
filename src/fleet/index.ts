@@ -35,6 +35,7 @@ export type { FleetDerivation, FleetResponse, FleetTraceEntry, FleetValue } from
 export { FLEET_SEED_WORD_COUNTS, fleetMasterFromSeedText, isPublishedTestMnemonic, PUBLISHED_TEST_MNEMONICS } from "./mnemonic";
 export { isKeySource, MasterKeySource } from "./source";
 export type { KeySource } from "./source";
+export { checkedRoot, EXPECTED_ROOT_PATTERN, masterFingerprint, normalizeRoot, ROOT_PATTERN } from "./root";
 export {
 	checkFleetIds,
 	defaultCheckPurposes,

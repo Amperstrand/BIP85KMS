@@ -6,15 +6,27 @@
  *   stdin  ── exactly one request, at most 4 KiB, then EOF
  *   audit  ── exactly ONE audit line: to stderr by default, or appended to
  *             the file given with --audit-file (UTC time, caller key
- *             fingerprint, client address, id, purposes, public_only —
- *             NEVER a derived value)
+ *             fingerprint, client address, the SEED's master fingerprint,
+ *             id, purposes, public_only — NEVER a derived value)
  *   stdout ── the response JSON, one line
  *   exit   ── 0 on success; 1 with a one-line message on stderr otherwise
  *
  * No prompts, no network, no state. It sits behind SSH's forced command
  * mechanism, where sshd is the network-facing authenticator:
  *
- *   restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+ *   restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>
+ *
+ * (sshd runs the command with ITS OWN PATH, which need not hold
+ * /usr/local/bin — hence the absolute path. A wrong path fails closed:
+ * "command not found", exit 127.)
+ *
+ * The seed is pinned. `--expect-root <8 hex>` is the BIP-32 master
+ * fingerprint of the fleet seed (public information; `fleet root` prints
+ * it). A seed file with another fingerprint — another file, a mistyped
+ * word that still passes its checksum — is refused before stdin is read
+ * and before anything is derived. Without the flag the seed is still
+ * identified in the audit line by `root=<fingerprint>`, which is `-`
+ * exactly when no key source could be opened (so nothing was derived).
  *
  * What sshd tells the command about the caller (both optional):
  *   SSH_CONNECTION   "clientaddr clientport serveraddr serverport" — set by
@@ -46,6 +58,7 @@ import type { Readable } from "node:stream";
 import { concatBytes } from "@noble/hashes/utils";
 import { deriveFleet, serializeFleetResponse } from "../derive";
 import { parseFleetRequest } from "../request";
+import { checkedRoot, ROOT_PATTERN } from "../root";
 import { FLEET_MAX_REQUEST_BYTES, FLEET_MAX_PURPOSES, FleetError, isFleetId, isFleetPurpose } from "../scheme";
 import type { KeySource } from "../source";
 
@@ -101,6 +114,12 @@ export interface ServeOptions {
 	/** Append the audit line to this file (one write, O_APPEND) instead of stderr. */
 	readonly auditFile?: string;
 	readonly timeoutMs?: number;
+	/**
+	 * The pinned fleet seed: its BIP-32 master fingerprint, 8 lower-case hex
+	 * (see src/fleet/root.ts). A seed with another fingerprint is refused
+	 * before stdin is read and before anything is derived.
+	 */
+	readonly expectRoot?: string;
 }
 
 export interface ServeResult {
@@ -288,7 +307,9 @@ function openAuditFile(path: string): number {
  *
  * `openSource` is called once, BEFORE stdin is touched, so a misconfigured
  * KMS refuses without waiting on a client; the source it returns is closed
- * here, whatever happens.
+ * here, whatever happens. The source's root fingerprint is checked against
+ * `options.expectRoot` right after it is opened — still before stdin — and
+ * goes into every audit line as `root=`.
  */
 export async function serve(
 	openSource: () => KeySource,
@@ -312,9 +333,17 @@ export async function serve(
 		}
 	}
 
+	let source: KeySource | null = null;
+	let sourceKind = "-";
+	/**
+	 * The seed's BIP-32 master fingerprint (public), or `-` exactly when no
+	 * key source was opened — which is to say: nothing could have been derived.
+	 */
+	let root = "-";
+
 	/** Writes exactly one audit line; every value comes from a closed grammar. */
 	const audit = (fields: readonly (readonly [string, string])[]): string => {
-		const line = `${AUDIT_PREFIX} v=1 ts=${ts} key=${key} from=${from} ${fields.map(([n, v]) => `${n}=${v}`).join(" ")}`;
+		const line = `${AUDIT_PREFIX} v=1 ts=${ts} key=${key} from=${from} root=${root} ${fields.map(([n, v]) => `${n}=${v}`).join(" ")}`;
 		if (auditFd !== null) writeSync(auditFd, `${line}\n`);
 		else io.stderr.write(`${line}\n`);
 		return line;
@@ -329,13 +358,12 @@ export async function serve(
 		return { exitCode: 1, auditLine: "" };
 	};
 
-	let source: KeySource | null = null;
-	let sourceKind = "-";
 	/** True once the "ok" audit line is written: nothing may add a second one. */
 	let audited = false;
 	try {
-		if (!io.stdin || io.stdinIsTTY) {
-			return refused("stdin-unavailable", "stdin is a terminal or closed; pipe exactly one JSON request");
+		// A malformed pin is a misconfiguration: refuse before the seed is read.
+		if (options.expectRoot !== undefined && !ROOT_PATTERN.test(options.expectRoot)) {
+			return refused("bad-root", "--expect-root must be exactly 8 hex digits (the BIP-32 master fingerprint; fleet root prints it)");
 		}
 
 		// The seed first: a misconfigured KMS refuses before waiting on a client.
@@ -348,6 +376,22 @@ export async function serve(
 			throw error;
 		}
 		sourceKind = SOURCE_KIND_PATTERN.test(source.kind) ? source.kind : "-";
+
+		// Then its identity — the pinned fleet seed or nothing: before stdin is
+		// touched, and before a single byte is derived.
+		try {
+			root = checkedRoot(source, options.expectRoot);
+		} catch (error) {
+			if (!(error instanceof FleetError)) throw error;
+			// The seed's own fingerprint (when it is well-formed) belongs in the
+			// line: it shows WHICH seed was found instead of the pinned one.
+			if (ROOT_PATTERN.test(source.rootFingerprint)) root = source.rootFingerprint;
+			return refused(reasonOf(error.code), error.message, [["source", sourceKind]]);
+		}
+
+		if (!io.stdin || io.stdinIsTTY) {
+			return refused("stdin-unavailable", "stdin is a terminal or closed; pipe exactly one JSON request", [["source", sourceKind]]);
+		}
 
 		let bytes: Uint8Array;
 		try {

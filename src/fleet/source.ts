@@ -34,10 +34,18 @@ import { HDKey } from "@scure/bip32";
 import { bip85Entropy } from "../bip85/entropy";
 import { deriveNip06 } from "../keys/nip06";
 import { masterFromMnemonic } from "../master";
+import { masterFingerprint } from "./root";
 
 export interface KeySource {
 	/** Stable, non-secret name for the audit line and for errors, e.g. `seed-file`. */
 	readonly kind: string;
+	/**
+	 * The BIP-32 master fingerprint of the key this source holds (8 lower-case
+	 * hex) — PUBLIC information, see root.ts. A deployment pins itself to the
+	 * fleet's fingerprint with it, and every audit line carries it. A source
+	 * is validated through it before anything is derived.
+	 */
+	readonly rootFingerprint: string;
 	/**
 	 * 64 bytes of BIP-85 entropy at `m/83696968'/{app}'/…` for a REGISTERED
 	 * application; `params` are the hardened segments after the app number.
@@ -56,10 +64,13 @@ export interface KeySource {
  */
 export class MasterKeySource implements KeySource {
 	readonly kind = "master-key";
+	/** Public: identifies the seed, derives nothing (root.ts). */
+	readonly rootFingerprint: string;
 	#master: HDKey | null;
 
 	constructor(master: HDKey) {
 		if (!master.privateKey) throw new Error("a key source needs the master PRIVATE key");
+		this.rootFingerprint = masterFingerprint(master);
 		this.#master = master;
 	}
 
@@ -94,6 +105,8 @@ export function isKeySource(value: unknown): value is KeySource {
 	return (
 		typeof candidate.kind === "string" &&
 		candidate.kind.length > 0 &&
+		typeof candidate.rootFingerprint === "string" &&
+		candidate.rootFingerprint.length > 0 &&
 		typeof candidate.bip85Entropy === "function" &&
 		typeof candidate.nip06SecretKey === "function" &&
 		typeof candidate.close === "function"

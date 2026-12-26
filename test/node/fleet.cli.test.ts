@@ -20,7 +20,7 @@ import { fleetMasterFromSeedText } from "../../src/fleet/mnemonic";
 import { MAX_SEED_FILE_BYTES, openSeedFileSource, readSeedFile } from "../../src/fleet/node/seed-file-source";
 import { callerAddress, callerKeyFingerprint, serve } from "../../src/fleet/node/serve";
 import type { KeySource } from "../../src/fleet/source";
-import { TEST_MNEMONIC_12, TEST_MNEMONIC_24 } from "./helpers";
+import { TEST_MNEMONIC_12, TEST_MNEMONIC_24, TEST_ROOT_12, TEST_ROOT_24 } from "./helpers";
 
 /** The published 12-word test mnemonic — the seed of every golden. */
 const SEED = TEST_MNEMONIC_12;
@@ -257,7 +257,7 @@ describe("fleet serve (forced-command mode)", () => {
 		expect(lines).toHaveLength(2);
 		expect(lines[0]).toMatch(new RegExp(`^${TEST_SEED_WARNING}`));
 		expect(lines[1]).toBe(
-			"bip85kms-fleet-audit v=1 ts=2026-12-25T17:30:00.000Z key=- from=192.0.2.10:51234 event=derive result=ok source=seed-file id=mac:020000000001 purposes=root_pw,wifi:fleet,wg,nostr,ssh_hostkey public_only=false",
+			`bip85kms-fleet-audit v=1 ts=2026-12-25T17:30:00.000Z key=- from=192.0.2.10:51234 root=${TEST_ROOT_12} event=derive result=ok source=seed-file id=mac:020000000001 purposes=root_pw,wifi:fleet,wg,nostr,ssh_hostkey public_only=false`,
 		);
 		expect(result.auditLine).toBe(lines[1]);
 		// the audit line and the error stream carry no derived value
@@ -304,7 +304,7 @@ describe("fleet serve (forced-command mode)", () => {
 		const lines = readFileSync(audit, "utf8").trimEnd().split("\n");
 		expect(lines).toHaveLength(3);
 		expect(lines[2]).toMatch(
-			/^bip85kms-fleet-audit v=\d ts=\S+ key=- from=192\.0\.2\.10:51234 event=derive result=refused reason=not-json source=seed-file id=- purposes=- public_only=-$/,
+			new RegExp(`^bip85kms-fleet-audit v=\\d ts=\\S+ key=- from=192\\.0\\.2\\.10:51234 root=${TEST_ROOT_12} event=derive result=refused reason=not-json source=seed-file id=- purposes=- public_only=-$`),
 		);
 	});
 
@@ -355,7 +355,7 @@ describe("fleet serve (forced-command mode)", () => {
 			const lines = err().trimEnd().split("\n");
 			expect(lines).toHaveLength(3);
 			expect(lines[0]).toMatch(new RegExp(`^${TEST_SEED_WARNING}`));
-			expect(lines[1]).toMatch(/^bip85kms-fleet-audit v=1 ts=2026-12-25T17:30:00\.000Z key=- from=- event=derive result=refused /);
+			expect(lines[1]).toMatch(new RegExp(`^bip85kms-fleet-audit v=1 ts=2026-12-25T17:30:00\\.000Z key=- from=- root=${TEST_ROOT_12} event=derive result=refused `));
 			for (const [field, fragment] of Object.entries(audit)) expect(lines[1]).toContain(fragment);
 			expect(lines[2]).toMatch(/^bip85kms: error: /);
 			expect(lines[2]).toMatch(message);
@@ -418,6 +418,70 @@ describe("fleet serve (forced-command mode)", () => {
 		expect(err()).toMatch(/insecure .*mode 0644/);
 	});
 
+	it("every audit line carries root=<the seed's master fingerprint>; root=- means no key source was opened", async () => {
+		const served = makeIo(REQUEST);
+		(await serve(openSeed(seed, served.io), served.io)).auditLine;
+		expect(served.err()).toContain(` key=- from=- root=${TEST_ROOT_12} event=derive result=ok source=seed-file `);
+		// a refused request: the root is still the seed's — WHICH seed answered is the point
+		const refusedRequest = makeIo("{not json");
+		await serve(openSeed(seed, refusedRequest.io), refusedRequest.io);
+		expect(refusedRequest.err()).toContain(` key=- from=- root=${TEST_ROOT_12} event=derive result=refused reason=not-json `);
+		// a terminal stdin: the seed is opened FIRST, so its root is known even though no request ever arrived
+		const tty = makeIo(REQUEST);
+		await serve(openSeed(seed, tty.io), { ...tty.io, stdinIsTTY: true });
+		expect(tty.err()).toContain(` root=${TEST_ROOT_12} event=derive result=refused reason=stdin-unavailable source=seed-file\n`);
+		// no key source at all: root=- says nothing could have been derived
+		const missing = makeIo(REQUEST);
+		await serve(openSeed(`${seed}.missing`, missing.io), missing.io);
+		expect(missing.err()).toContain(` key=- from=- root=- event=derive result=refused reason=seed-file-unreadable\n`);
+		expect(missing.err()).not.toContain(TEST_ROOT_12);
+		// the fingerprint is public: it never brings a value with it into the audit stream
+		expect(served.err()).not.toContain('"value"');
+		expect(served.err()).not.toContain(JSON.parse(served.out()).values.root_pw.value);
+	});
+
+	it("--expect-root: the fleet's fingerprint serves normally; another seed is refused BEFORE stdin is read or anything is derived", async () => {
+		const right = makeIo(REQUEST);
+		expect((await serve(openSeed(seed, right.io), right.io, { expectRoot: TEST_ROOT_12 })).exitCode).toBe(0);
+		expect(right.out()).toBe(goldenLine());
+
+		// The 24-word published test mnemonic: a DIFFERENT seed with a valid checksum — exactly what a wrong file or a mistyped word looks like.
+		const otherSeed = tmpFile("serve-other.seed", TEST_MNEMONIC_24);
+		let touched = false;
+		const wrong = makeIo(null);
+		const neverRead = new Readable({
+			read() {
+				touched = true;
+			},
+		});
+		const result = await serve(openSeed(otherSeed, wrong.io), { ...wrong.io, stdin: neverRead, timeoutMs: 10_000 }, { expectRoot: TEST_ROOT_12 });
+		expect(result.exitCode).toBe(1);
+		expect(touched).toBe(false);
+		expect(wrong.out()).toBe("");
+		// stderr: the published-test-seed warning, ONE audit line naming the seed found, the error naming both fingerprints.
+		const lines = wrong.err().trimEnd().split("\n");
+		expect(lines).toHaveLength(3);
+		expect(lines[0]).toMatch(new RegExp(`^${TEST_SEED_WARNING}`));
+		expect(lines[1]).toBe(
+			`bip85kms-fleet-audit v=1 ts=2026-12-25T17:30:00.000Z key=- from=- root=${TEST_ROOT_24} event=derive result=refused reason=root-mismatch source=seed-file`,
+		);
+		expect(lines[2]).toBe(
+			`bip85kms: error: the seed is not the expected fleet seed: its BIP-32 master fingerprint is ${TEST_ROOT_24}, but --expect-root pins ${TEST_ROOT_12}; nothing was derived`,
+		);
+		expect(wrong.err()).not.toContain("abandon");
+	});
+
+	it("--expect-root as serve() takes it must be normalised: a pin that is not 8 lower-case hex is a refusal, never a silent match or miss", async () => {
+		for (const pin of ["73C5DA0A", "73c5da0", "73c5da0aa", "deadbeef!", ""]) {
+			const { io, out, err } = makeIo(REQUEST);
+			expect((await serve(openSeed(seed, io), io, { expectRoot: pin })).exitCode, JSON.stringify(pin)).toBe(1);
+			expect(out(), JSON.stringify(pin)).toBe("");
+			// refused before the seed is even opened: root=-
+			expect(err(), JSON.stringify(pin)).toContain(` from=- root=- event=derive result=refused reason=bad-root\n`);
+			expect(err(), JSON.stringify(pin)).toMatch(/--expect-root must be exactly 8 hex digits/);
+		}
+	});
+
 	it("a response that cannot be delivered (closed stdout) never yields a second audit line", async () => {
 		const harness = makeIo(REQUEST);
 		let auditLines = 0;
@@ -449,6 +513,7 @@ describe("fleet serve (forced-command mode)", () => {
 		let closed = 0;
 		const source: KeySource = {
 			kind: "fake",
+			rootFingerprint: inner.rootFingerprint,
 			bip85Entropy: (app, params) => inner.bip85Entropy(app, params),
 			nip06SecretKey: (account) => inner.nip06SecretKey(account),
 			close: () => {
@@ -467,6 +532,7 @@ describe("fleet serve (forced-command mode)", () => {
 
 describe("cli (in-process)", () => {
 	const seed = tmpFile("cli.seed", SEED);
+	const TEST_SEED_WARNING = "warning: the seed is a PUBLISHED BIP-39 test mnemonic";
 
 	it("fleet index prints the index; --json adds standard, app and path — without any seed", async () => {
 		const plain = makeIo();
@@ -513,6 +579,61 @@ describe("cli (in-process)", () => {
 		expect(await main(["fleet", "derive", "--seed-file", tmpFile("13.seed", `${SEED} abandon`), "--request", requestFile], io)).toBe(1);
 		expect(out()).toBe("");
 		expect(err()).toMatch(/got 13 words/);
+	});
+
+	it("fleet root prints the seed's master fingerprint (public) and derives nothing", async () => {
+		const plain = makeIo();
+		expect(await main(["fleet", "root", "--seed-file", seed], plain.io)).toBe(0);
+		expect(plain.out()).toBe(`${TEST_ROOT_12}\n`);
+		const json = makeIo();
+		expect(await main(["fleet", "root", "--seed-file", seed, "--json"], json.io)).toBe(0);
+		expect(JSON.parse(json.out())).toEqual({ scheme: "conwrt-bip85-v1", root: TEST_ROOT_12, words: 12 });
+		// the only stderr is the published-test-seed warning; no value and no mnemonic anywhere
+		expect(plain.err()).toMatch(new RegExp(`^${TEST_SEED_WARNING}`));
+		expect(`${plain.out()}${json.out()}${json.err()}`).not.toMatch(/"value"|abandon/);
+	});
+
+	it("--expect-root: fleet root and fleet derive refuse another seed before reading anything; the fleet's seed derives the golden; a malformed pin is a usage error", async () => {
+		const other = tmpFile("cli-other.seed", TEST_MNEMONIC_24);
+		const mismatchMessage = `its BIP-32 master fingerprint is ${TEST_ROOT_24}, but --expect-root pins ${TEST_ROOT_12}`;
+		// fleet root
+		const mismatch = makeIo();
+		expect(await main(["fleet", "root", "--seed-file", other, "--expect-root", TEST_ROOT_12], mismatch.io)).toBe(1);
+		expect(mismatch.out()).toBe("");
+		expect(mismatch.err()).toContain(mismatchMessage);
+		expect(mismatch.err()).not.toContain("abandon");
+		const match = makeIo();
+		// either case is accepted on the command line and normalised to the lower-case form
+		expect(await main(["fleet", "root", "--seed-file", other, "--expect-root", TEST_ROOT_24.toUpperCase()], match.io)).toBe(0);
+		expect(match.out()).toBe(`${TEST_ROOT_24}\n`);
+		// fleet derive: refused before the REQUEST is read (stdin never touched)
+		let touched = false;
+		const derive = makeIo(null);
+		derive.io.stdin = new Readable({
+			read() {
+				touched = true;
+			},
+		});
+		expect(await main(["fleet", "derive", "--seed-file", other, "--request", "-", "--expect-root", TEST_ROOT_12], derive.io)).toBe(1);
+		expect(touched).toBe(false);
+		expect(derive.out()).toBe("");
+		expect(derive.err()).toContain(mismatchMessage);
+		expect(derive.err()).toContain("nothing was derived");
+		const ok = makeIo(REQUEST);
+		expect(await main(["fleet", "derive", "--seed-file", seed, "--request", "-", "--expect-root", TEST_ROOT_12], ok.io)).toBe(0);
+		expect(ok.out()).toBe(goldenLine());
+		// a pin that is not 8 hex digits cannot be compared: usage error, nothing read
+		for (const pin of ["73c5da0", "73c5da0aa", "not-a-fingerprint", "0x73c5da0a", "73c5da0 "]) {
+			const requestFile = tmpFile("pin-request.json", REQUEST, 0o600);
+			const deriveUsage = makeIo();
+			expect(await main(["fleet", "derive", "--seed-file", other, "--request", requestFile, "--expect-root", pin], deriveUsage.io), JSON.stringify(pin)).toBe(2);
+			expect(deriveUsage.err(), JSON.stringify(pin)).toMatch(/usage error: --expect-root must be exactly 8 hex digits/);
+			const serveUsage = makeIo("");
+			expect(await main(["fleet", "serve", "--seed-file", seed, "--expect-root", pin], serveUsage.io), JSON.stringify(pin)).toBe(2);
+			const rootUsage = makeIo();
+			expect(await main(["fleet", "root", "--seed-file", seed, "--expect-root", pin], rootUsage.io), JSON.stringify(pin)).toBe(2);
+			expect(`${deriveUsage.out()}${serveUsage.out()}${rootUsage.out()}`).toBe("");
+		}
 	});
 
 	it("usage errors exit 2; refusals exit 1; neither prints a value", async () => {
@@ -653,6 +774,15 @@ describe("cli (in-process)", () => {
 		const index = makeIo();
 		await main(["help", "fleet", "index"], index.io);
 		expect(index.out()).toContain("Needs NO seed");
+		const root = makeIo();
+		await main(["help", "fleet", "root"], root.io);
+		expect(root.out()).toContain("WELL-FORMED, not that it is the right");
+		expect(root.out()).toContain("Derives nothing and reads no stdin");
+		for (const argv of [["help", "fleet", "derive"], ["help", "fleet", "serve"], ["help", "fleet", "root"]]) {
+			const { io, out } = makeIo();
+			await main(argv, io);
+			expect(out(), argv.join(" ")).toContain("--expect-root");
+		}
 		const serveHelp = makeIo();
 		await main(["help", "fleet", "serve"], serveHelp.io);
 		expect(serveHelp.out()).toContain('restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>');
@@ -699,7 +829,26 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 		expect(result.stdout).toBe(goldenLine(true));
 		const audit = result.stderr.split("\n").filter((line) => line.startsWith("bip85kms-fleet-audit"));
 		expect(audit).toHaveLength(1);
-		expect(audit[0]).toMatch(/ key=- from=- event=derive result=ok source=seed-file .* public_only=true$/);
+		expect(audit[0]).toMatch(new RegExp(` key=- from=- root=${TEST_ROOT_12} event=derive result=ok source=seed-file .* public_only=true$`));
+	});
+
+	it("fleet root end to end, and a serve pinned with --expect-root", () => {
+		const seed = tmpFile("spawn-pin.seed", SEED);
+		const root = runCli(["fleet", "root", "--seed-file", seed]);
+		expect(root.status).toBe(0);
+		expect(root.stdout).toBe(`${TEST_ROOT_12}\n`);
+		const pinned = runCli(["fleet", "serve", "--seed-file", seed, "--expect-root", TEST_ROOT_12], PUBLIC_REQUEST);
+		expect(pinned.status).toBe(0);
+		expect(pinned.stdout).toBe(goldenLine(true));
+		expect(pinned.stderr.split("\n").filter((line) => line.startsWith("bip85kms-fleet-audit"))).toHaveLength(1);
+		// the pin of ANOTHER seed (here: the 24-word published test mnemonic's): no response, one audit line, exit 1
+		const wrongPin = runCli(["fleet", "serve", "--seed-file", seed, "--expect-root", TEST_ROOT_24], PUBLIC_REQUEST);
+		expect(wrongPin.status).toBe(1);
+		expect(wrongPin.stdout).toBe("");
+		const audit = wrongPin.stderr.split("\n").filter((line) => line.startsWith("bip85kms-fleet-audit"));
+		expect(audit).toHaveLength(1);
+		expect(audit[0]).toContain(` root=${TEST_ROOT_12} event=derive result=refused reason=root-mismatch source=seed-file`);
+		expect(wrongPin.stderr).toContain(`its BIP-32 master fingerprint is ${TEST_ROOT_12}, but --expect-root pins ${TEST_ROOT_24}`);
 	});
 
 	it("exits 2 on a usage error and 1 on a refusal", () => {
