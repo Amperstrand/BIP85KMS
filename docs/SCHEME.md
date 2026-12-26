@@ -180,6 +180,14 @@ no secrets. It **fails closed (exit 1)** when:
    purpose of every identifier is unchecked. The summary then carries
    `"unchecked": ["wifi"]` and `"ok": false`.
 
+A network named twice (`--wifi-net fleet --wifi-net fleet`, or `fleet,guest`
+together with `guest`) is none of these: it is the same `wifi:<net>` purpose
+twice in the purpose list, which would pair every identifier *with itself*
+and suggest a suffix for each. The purpose list must be explicit — the
+library refuses a repeated purpose (`validateCheckPurposes`) and the command
+line a repeated network (a usage error, exit `2`) — and the collision test
+does not run.
+
 **The gate.** Registering an identity — adding an identifier to the
 registry, and provisioning a device from it — must be gated on a `fleet
 check` that **exits `0`** over the complete registry with every Wi-Fi

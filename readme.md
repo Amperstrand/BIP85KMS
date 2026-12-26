@@ -62,11 +62,32 @@ Node 22 or later.
 ```sh
 npm ci && npm run build:cli          # -> dist/cli.js, a single-file ESM bundle
 install -D -m 0755 dist/cli.js /usr/local/lib/bip85kms/cli.mjs
-printf '#!/bin/sh\nexec node /usr/local/lib/bip85kms/cli.mjs "$@"\n' > /usr/local/bin/bip85kms
+printf '#!/bin/sh\nexec /usr/bin/node /usr/local/lib/bip85kms/cli.mjs "$@"\n' > /usr/local/bin/bip85kms
 chmod 0755 /usr/local/bin/bip85kms
 ```
 
+The wrapper names `node` by its **absolute path**. It is run by sshd's forced
+command, which uses sshd's own `PATH` — there `node` need not be found, and
+the KMS would answer `command not found` (exit 127). `/usr/bin/node` is where
+most distributions put it; confirm on the host with `command -v node` and
+write that path.
+
 For development, `npx tsx src/cli.ts …` runs the same thing from source.
+
+### Exit codes
+
+Every command exits `0` on success, `1` on a refusal or a mismatch, or `2`
+on a malformed argument or pin.
+
+| exit   | meaning                       | examples                                                                                                                                                                                                                |
+|--------|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0`    | success                       | the request was served; `fleet root` printed the fingerprint; `fleet check` found no collision and could check every purpose                                                                                            |
+| `1`    | refusal or mismatch           | a seed file that is not `0400`; a seed that is not the pinned one; a request the schema refuses; a `fleet check` that found a collision or left a purpose unchecked; a file or stream that could not be read or written |
+| `2`    | malformed argument or pin     | an unknown, missing or malformed argument; an `--expect-root` that is not 8 hex digits; a `--wifi-net` that is not a network name, or names a network twice                                                             |
+
+`--help` is a success. A failed write to stdout or stderr (a closed pipe, a
+full disk) is one line on the other stream and exit `1` — never a stack
+trace; `fleet serve` reports a response it could not deliver itself (below).
 
 ### The seed
 
@@ -118,8 +139,9 @@ $ bip85kms fleet root --seed-file /etc/conwrt-fleet/master.seed
 4. **Read it in the audit trail**: every audit line of `fleet serve` carries
    `root=<fingerprint>`.
 
-`root=-` in an audit line means no key source was opened at all — so nothing
-was derived.
+`root=-` in an audit line means nothing was derived: the request was refused
+before any key was asked for one — no key source could be opened, or the
+seed's fingerprint could not be established.
 
 ### `fleet index` — no seed needed
 
@@ -190,8 +212,8 @@ bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35Qwg
   That needs `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
 * `from=` is the client address of `SSH_CONNECTION`.
 * `root=` is the master fingerprint of the seed that answered (above; the
-  example shows the published test mnemonic's). `-` exactly when no key
-  source was opened, i.e. nothing was derived.
+  example shows the published test mnemonic's). `-` means nothing was
+  derived: the request was refused before any key was asked for one.
 * **sshd forwards a forced command's stderr to the client**, so an audit line
   on stderr is seen by the caller, not kept on the server. For a server-side
   trail, add `--audit-file PATH`: the line is appended there instead (created
@@ -217,6 +239,11 @@ entry, in registry order. The command reads **identifiers only** — no seed, no
 secrets — and fails closed (exit 1), naming both identifiers, the purpose and
 the first free `#n` suffix for the newer one. It is a consumer-side safety net;
 derivation itself never consults a registry.
+
+Name every Wi-Fi network **once**. A network named twice (`--wifi-net fleet
+--wifi-net fleet`) is not a collision: it is the same `wifi:<net>` purpose
+twice, which would pair every identifier with itself — so it is a usage error
+(exit 2) and the check does not run.
 
 **It is also the only defence against a *forced* collision**, so it never
 passes on a check it could not perform:

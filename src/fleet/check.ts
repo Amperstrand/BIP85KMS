@@ -26,6 +26,8 @@
  *     `unchecked` and makes `ok` false (`wifi:<net>` needs its network
  *     names; a fixed purpose left out is unchecked too).
  * `ok` is true only when every family was checked AND no collision was found.
+ * And the purpose list must be explicit: the same purpose twice is refused
+ * (validateCheckPurposes) — it would pair every identifier with itself.
  */
 
 import { FLEET_FIXED_PURPOSES, FleetError, fleetIndex, isFleetId, isFleetPurpose, purposeFamily, splitFleetId } from "./scheme";
@@ -127,10 +129,20 @@ export function defaultCheckPurposes(wifiNets: readonly string[] = []): string[]
 	return [...FLEET_FIXED_PURPOSES, ...wifiNets.map((net) => `wifi:${net}`)];
 }
 
+/**
+ * `purposes` must be recognised purposes, each listed ONCE. A purpose
+ * listed twice — a Wi-Fi network named twice on the command line — pairs
+ * every identifier WITH ITSELF: a "collision" per identifier, each with a
+ * suffix as its "fix", and following that advice would move every key of
+ * every device. Refused here, where a library caller meets it too.
+ */
 export function validateCheckPurposes(purposes: readonly string[]): void {
 	if (purposes.length === 0) throw new FleetError("BAD_PURPOSE", "no purposes to check");
+	const seen = new Set<string>();
 	for (const purpose of purposes) {
 		if (!isFleetPurpose(purpose)) throw new FleetError("BAD_PURPOSE", "not a recognised purpose");
+		if (seen.has(purpose)) throw new FleetError("BAD_PURPOSE", `purpose ${purpose} is listed twice`);
+		seen.add(purpose);
 	}
 }
 

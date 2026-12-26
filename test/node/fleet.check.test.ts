@@ -225,6 +225,37 @@ describe("fleet check — fails closed on a planted duplicate", () => {
 	});
 });
 
+describe("fleet check — a purpose listed twice", () => {
+	// What `--wifi-net fleet --wifi-net fleet` builds: the same wifi:<net> purpose twice in one list.
+	// The CLI refuses that as a usage error; the rule lives here too, where a library caller meets it.
+	const twice = [...ALL, "wifi:fleet"];
+
+	it("is refused: unchecked, it reported every identifier as colliding WITH ITSELF and advised bumping it", () => {
+		for (const purposes of [twice, defaultCheckPurposes(["fleet", "fleet"]), [...FIXED, "wg"]]) {
+			let reported: unknown;
+			try {
+				reported = checkFleetIds(records({ id: A }, { id: B }), purposes);
+			} catch (error) {
+				expect(error).toBeInstanceOf(FleetError);
+				expect((error as FleetError).code).toBe("BAD_PURPOSE");
+				expect((error as FleetError).message).toMatch(/listed twice/);
+				continue;
+			}
+			const result = reported as ReturnType<typeof checkFleetIds>;
+			throw new Error(
+				`not refused for [${purposes.join(",")}]: ok=${result.ok}, ${result.collisions.length} collision(s), first "fix" = ${JSON.stringify(result.collisions[0]?.suggestion)}`,
+			);
+		}
+	});
+
+	it("validateCheckPurposes names the purpose, for a fixed purpose as for a network", () => {
+		expect(() => validateCheckPurposes(twice)).toThrow(/purpose wifi:fleet is listed twice/);
+		expect(() => validateCheckPurposes(["root_pw", ...FIXED])).toThrow(/purpose root_pw is listed twice/);
+		// distinct networks are distinct purposes: nothing to refuse
+		expect(() => validateCheckPurposes(defaultCheckPurposes(["fleet", "guest", "iot"]))).not.toThrow();
+	});
+});
+
 describe("purpose scope", () => {
 	it("defaults to the fixed purposes; wifi purposes need their network names", () => {
 		expect(defaultCheckPurposes()).toEqual(["root_pw", "ssh_hostkey", "wg", "wg_psk", "nostr", "provision_key", "age"]);

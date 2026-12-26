@@ -6,7 +6,7 @@
  * All seeds here are PUBLISHED BIP-39 test mnemonics.
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,9 @@ const REQUEST = JSON.stringify({
 	public_only: false,
 });
 const PUBLIC_REQUEST = JSON.stringify({ ...JSON.parse(REQUEST), public_only: true });
+
+/** A registry export with a REAL root_pw collision: mac:00000001105e and mac:00000001c2b0 share index 528090723. */
+const PLANTED = '{"id": "mac:020000000001", "model": "example"}\n\n{"id": "mac:00000001105e"}\n{"id": "mac:00000001c2b0"}\n';
 
 type GoldenResponse = { values: Record<string, { app: number | null; path: string; value?: string; public?: string | null }> };
 
@@ -740,6 +743,7 @@ describe("cli (in-process)", () => {
 			[["fleet", "index", "--purpose", "wg", "--id", "serial:1"], 2, /serial and uuid identifiers are reserved/],
 			[["fleet", "index", "--purpose", "wg", "--id", "mac:020000000001", "--bogus"], 2, /unknown argument/],
 			[["fleet", "index", "--purpose", "wg", "--purpose", "nostr", "--id", "mac:020000000001"], 2, /given twice/],
+			[["fleet", "check", "--ids", tmpFile("ids-clean.jsonl", '{"id": "mac:020000000001"}\n', 0o600), "--wifi-net", "Fleet"], 2, /usage error: --wifi-net "Fleet": a network name is/],
 			[["fleet", "derive", "--seed-file", seed, "--request", tmpFile("bad.json", '{"scheme":"x"}')], 1, /scheme must be/],
 			[["fleet", "derive", "--seed-file", `${seed}.missing`, "--request", "-"], 1, /cannot read seed file/],
 			[["fleet", "derive", "--seed-file", tmpFile("loose.seed", SEED, 0o644), "--request", tmpFile("ok2.json", REQUEST)], 1, /insecure .*mode 0644/],
@@ -815,11 +819,7 @@ describe("cli (in-process)", () => {
 	});
 
 	it("fleet check: exit 1 on a planted duplicate, naming both identifiers and the purpose and the fix", async () => {
-		const dirty = tmpFile(
-			"ids-dirty.jsonl",
-			'{"id": "mac:020000000001", "model": "example"}\n\n{"id": "mac:00000001105e"}\n{"id": "mac:00000001c2b0"}\n',
-			0o600,
-		);
+		const dirty = tmpFile("ids-dirty.jsonl", PLANTED, 0o600);
 		const bad = makeIo();
 		expect(await main(["fleet", "check", "--ids", dirty, "--wifi-net", "fleet"], bad.io)).toBe(1);
 		// Line numbers are physical lines of the registry export.
@@ -836,6 +836,35 @@ describe("cli (in-process)", () => {
 		expect(both.err()).toContain("collision on purpose root_pw: mac:00000001105e");
 		expect(both.err()).toContain("NOT checked: wifi:<net> (no --wifi-net was given)");
 		expect(JSON.parse(both.out())).toMatchObject({ ok: false, unchecked: ["wifi"] });
+	});
+
+	it("fleet check: a Wi-Fi network named twice is a usage error — the collision test does not run, so nothing 'collides with itself'", async () => {
+		const dirty = tmpFile("ids-planted.jsonl", PLANTED, 0o600);
+		// However the repeat is spelled, it names the network and stops there.
+		for (const [argv, twice] of [
+			[["--wifi-net", "fleet", "--wifi-net", "fleet"], "fleet"],
+			[["--wifi-net", "fleet,guest", "--wifi-net", "guest"], "guest"],
+			[["--wifi-net", "fleet, fleet"], "fleet"],
+		] as const) {
+			const { io, out, err } = makeIo();
+			expect(await main(["fleet", "check", "--ids", dirty, ...argv], io), argv.join(" ")).toBe(2);
+			expect(out(), argv.join(" ")).toBe("");
+			// One usage error, the help pointer, and NOT a collision report: before this was a usage error
+			// the doubled `wifi:<net>` purpose paired every identifier with itself and advised a bump for each.
+			expect(err(), argv.join(" ")).toBe(
+				`bip85kms: usage error: --wifi-net names "${twice}" twice: name every Wi-Fi network once\nrun "bip85kms help" for usage\n`,
+			);
+		}
+		// It is an argument error, settled before anything is read: not even a missing registry is reported.
+		const unread = makeIo();
+		expect(await main(["fleet", "check", "--ids", `${dirty}.missing`, "--wifi-net", "fleet", "--wifi-net", "fleet"], unread.io)).toBe(2);
+		expect(unread.err()).not.toMatch(/cannot read/);
+		// Each network named once, the same registry reports the REAL collision — still exit 1, with the fix.
+		const real = makeIo();
+		expect(await main(["fleet", "check", "--ids", dirty, "--wifi-net", "fleet,guest"], real.io)).toBe(1);
+		expect(real.err()).toContain("collision on purpose root_pw: mac:00000001105e (line 3, root_pw) and mac:00000001c2b0 (line 4, root_pw)");
+		expect(real.err()).toContain("fix: move the newer identifier to mac:00000001c2b0#1 (record idx_bump: 1)");
+		expect(real.err()).not.toMatch(/usage error/);
 	});
 
 	it("help states the standards, the convention, the stateless idea, the seed lengths and that check is not part of derivation", async () => {
@@ -900,6 +929,36 @@ const TSX = join(REPO, "node_modules", ".bin", "tsx");
 
 function runCli(args: string[], input?: string) {
 	return spawnSync(TSX, ["src/cli.ts", ...args], { cwd: REPO, input, encoding: "utf8", timeout: 60_000 });
+}
+
+/**
+ * Runs the CLI as a client that is GONE would leave it: the read end of
+ * `closed` is destroyed on this side before the child writes. Reports what
+ * the other streams carried, and whether the child died of an uncaught
+ * exception: NODE_OPTIONS makes Node write a diagnostic report into
+ * `reports` if it does — with stderr dead, that file is the only place a
+ * crash shows.
+ */
+async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" | "stderr")[], reports: string) {
+	const child = spawn(TSX, ["src/cli.ts", ...args], {
+		cwd: REPO,
+		stdio: ["ignore", "pipe", "pipe"],
+		env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() },
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout.setEncoding("utf8");
+	child.stdout.on("data", (chunk: string) => {
+		stdout += chunk;
+	});
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk: string) => {
+		stderr += chunk;
+	});
+	// The client goes away BEFORE the child writes.
+	for (const stream of closed) child[stream].destroy();
+	const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
+	return { status, stdout, stderr, crashed: readdirSync(reports).length > 0 };
 }
 
 describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () => {
@@ -994,6 +1053,41 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 		expect(stderr.trimEnd()).toBe("bip85kms: error: cannot write to stdout (EPIPE); the output is incomplete");
 	});
 
+	/** A fresh directory for Node's diagnostic reports (see runCliWithClosedPipe). */
+	const reportsDir = (): string => {
+		const reports = tmpPath("reports");
+		mkdirSync(reports);
+		return reports;
+	};
+
+	it("`fleet serve --help` to a closed stdout: one line and exit 1 like every other command — not an unhandled-error report", async () => {
+		for (const flag of ["--help", "-h"]) {
+			const run = await runCliWithClosedPipe(["fleet", "serve", flag], ["stdout"], reportsDir());
+			expect(run.crashed, flag).toBe(false);
+			expect(run.status, flag).toBe(1);
+			expect(run.stderr.trimEnd(), flag).toBe("bip85kms: error: cannot write to stdout (EPIPE); the output is incomplete");
+			expect(run.stdout, flag).toBe("");
+		}
+	});
+
+	it("a stderr nobody reads any more (the client is gone) does not kill the command: the report goes to stdout, exit 1, no crash", async () => {
+		const seed = tmpFile("spawn-stderr-gone.seed", SEED);
+		const run = await runCliWithClosedPipe(["fleet", "root", "--seed-file", seed], ["stderr"], reportsDir());
+		// The fingerprint first; the published-test-seed warning was lost with stderr, and that is reported.
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe(`${TEST_ROOT_12}\nbip85kms: error: cannot write to stderr (EPIPE); the output is incomplete\n`);
+		expect(run.stderr).toBe("");
+	});
+
+	it("both pipes gone: exit 1 without a crash — the report of the failed stdout write survives the dead stderr", async () => {
+		const run = await runCliWithClosedPipe(["fleet", "index", "--purpose", "root_pw", "--id", "mac:020000000002"], ["stdout", "stderr"], reportsDir());
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe("");
+		expect(run.stderr).toBe("");
+	});
+
 	it("fleet check exits 1 on an empty registry and when no Wi-Fi network is named; 0 only when it could check everything", () => {
 		const clean = tmpFile("spawn-ids.jsonl", '{"id": "mac:020000000001"}\n', 0o600);
 		const empty = runCli(["fleet", "check", "--ids", tmpFile("spawn-ids-empty.jsonl", "\n", 0o600), "--wifi-net", "fleet"]);
@@ -1007,6 +1101,17 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 		expect(named.status).toBe(0);
 		expect(JSON.parse(named.stdout)).toMatchObject({ ok: true, unchecked: [] });
 		expect(named.stderr).toBe("");
+	});
+
+	it("fleet check: a network named twice exits 2 with nothing on stdout; a real collision still exits 1 and is named", () => {
+		const dirty = tmpFile("spawn-ids-planted.jsonl", PLANTED, 0o600);
+		const twice = runCli(["fleet", "check", "--ids", dirty, "--wifi-net", "fleet", "--wifi-net", "fleet"]);
+		expect(twice.status).toBe(2);
+		expect(twice.stdout).toBe("");
+		expect(twice.stderr).toBe('bip85kms: usage error: --wifi-net names "fleet" twice: name every Wi-Fi network once\nrun "bip85kms help" for usage\n');
+		const once = runCli(["fleet", "check", "--ids", dirty, "--wifi-net", "fleet"]);
+		expect(once.status).toBe(1);
+		expect(once.stderr).toContain("collision on purpose root_pw: mac:00000001105e (line 3, root_pw)");
 	});
 });
 

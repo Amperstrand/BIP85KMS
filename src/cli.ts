@@ -26,6 +26,7 @@ import {
 	FLEET_FIXED_PURPOSES,
 	FLEET_MAX_REQUEST_BYTES,
 	FLEET_SCHEME,
+	FLEET_WIFI_NAME_PATTERN,
 	FLEET_SEED_WORD_COUNTS,
 	FleetError,
 	fleetIndex,
@@ -127,7 +128,8 @@ Usage:
                        idx_bump is optional (0 or absent = no collision suffix).
                        Other keys in a line are ignored. "-" reads stdin.
   --wifi-net NAME     a Wi-Fi network name to check as wifi:<net>
-                       (repeatable, or comma-separated)
+                       (repeatable, or comma-separated; name each network
+                       ONCE — a network named twice is a usage error)
   --json              machine-readable summary on stdout
 
 Fails closed (exit 1, naming both identifiers and the purpose) when any two
@@ -349,6 +351,26 @@ function many(values: Map<string, string[] | true>, name: string): string[] {
 }
 
 /**
+ * The `--wifi-net` values: each a network name, each given ONCE. The list
+ * is explicit by design. A network named twice — `--wifi-net fleet
+ * --wifi-net fleet`, or `fleet,guest` and `guest` — is the same
+ * `wifi:<net>` purpose twice, and the collision test would pair every
+ * identifier WITH ITSELF and advise a suffix for each: advice that,
+ * followed, renames identifiers and moves every key of every device. So it
+ * is a usage error, settled before anything is read.
+ */
+function wifiNetsOption(values: Map<string, string[] | true>): string[] {
+	const nets = many(values, "wifi-net");
+	const seen = new Set<string>();
+	for (const net of nets) {
+		if (!FLEET_WIFI_NAME_PATTERN.test(net)) throw new UsageError(`--wifi-net ${JSON.stringify(net)}: a network name is [a-z0-9_-]{1,16}`);
+		if (seen.has(net)) throw new UsageError(`--wifi-net names ${JSON.stringify(net)} twice: name every Wi-Fi network once`);
+		seen.add(net);
+	}
+	return nets;
+}
+
+/**
  * `--expect-root`: the pinned fleet seed, as the BIP-32 master fingerprint
  * `fleet root` prints it. Exactly 8 hex digits in either case; returned in
  * the lower-case form the key sources report. Anything else is a usage error:
@@ -415,6 +437,7 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 	}
 	const ids = one(values, "ids");
 	if (ids === undefined) throw new UsageError("--ids is required (a JSON Lines file, or - for stdin)");
+	const wifiNets = wifiNetsOption(values);
 
 	const run = (text: string): number => {
 		const entries = [];
@@ -428,10 +451,6 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 				throw new Error(`ids line ${i + 1}: not valid JSON`);
 			}
 			entries.push(validateFleetIdRecord(record, i + 1));
-		}
-		const wifiNets = many(values, "wifi-net");
-		for (const net of wifiNets) {
-			if (!/^[a-z0-9_-]{1,16}$/.test(net)) throw new Error(`--wifi-net ${JSON.stringify(net)}: a network name is [a-z0-9_-]{1,16}`);
 		}
 		const purposes = defaultCheckPurposes(wifiNets);
 		validateCheckPurposes(purposes);
@@ -608,18 +627,30 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
 // Run only when executed directly (tests and the bundle both import main()).
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const argv = process.argv.slice(2);
-	// A failed write to stdout (EPIPE, ENOSPC) is an ASYNC `error` event on the
-	// stream — an uncaught exception, i.e. a stack trace and exit 1 by crash.
-	// `fleet serve` handles its own delivery (serve.ts, deliver()); every
-	// other command gets one line and exit 1 from here.
-	if (!(argv[0] === "fleet" && argv[1] === "serve")) {
-		let reported = false;
-		process.stdout.on("error", (error: NodeJS.ErrnoException) => {
-			if (reported) return;
-			reported = true;
-			process.stderr.write(`bip85kms: error: cannot write to stdout (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
-			process.exitCode = EXIT_FAILED;
-		});
+	// A failed write to stdout OR stderr (EPIPE, ENOSPC) is an ASYNC `error`
+	// event on the stream — an uncaught exception, i.e. a stack trace and
+	// exit 1 by crash.
+	// `fleet serve` handles its own delivery (serve.ts, deliver()), and a
+	// failed write to ITS stderr — the audit line, unless --audit-file — must
+	// keep stopping it before anything is derived: it gets no handler here.
+	// `fleet serve --help` never reaches serve(), so with --help/-h on the
+	// command line it is treated like every other command: ONE line, on the
+	// stream that still works, and exit 1.
+	const isServe = argv[0] === "fleet" && argv[1] === "serve";
+	const asksForHelp = argv.includes("--help") || argv.includes("-h");
+	/** The first stream whose write failed: it decides the exit code, whatever the command's own verdict. */
+	let failed: "stdout" | "stderr" | null = null;
+	if (!isServe || asksForHelp) {
+		const watch = (stream: NodeJS.WriteStream, name: "stdout" | "stderr", other: NodeJS.WriteStream): void => {
+			stream.on("error", (error: NodeJS.ErrnoException) => {
+				if (failed !== null) return; // already reported — possibly INTO this stream
+				failed = name;
+				other.write(`bip85kms: error: cannot write to ${name} (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
+				process.exitCode = EXIT_FAILED;
+			});
+		};
+		watch(process.stdout, "stdout", process.stderr);
+		watch(process.stderr, "stderr", process.stdout);
 	}
 	const io: CliIo = {
 		stdin: process.stdin,
@@ -630,7 +661,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	};
 	main(argv, io).then(
 		(code) => {
-			process.exitCode = code;
+			// A failed write outlives the command's own verdict.
+			process.exitCode = failed === null ? code : EXIT_FAILED;
 			// Do not linger on a stdin that was never closed.
 			process.stdin.pause();
 		},
