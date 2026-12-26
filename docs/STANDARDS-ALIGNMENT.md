@@ -89,7 +89,9 @@ name `conwrt-bip85-v1`:
 
 A fully hardened tree is the only shape a BIP-85-capable signer must support;
 NIP-06 additionally needs one non-hardened pair (`0/0`). The key-source
-interface therefore has two operations (SCHEME.md §1).
+interface therefore has two derivation operations — plus one public
+attribute, the master fingerprint a deployment pins its seed by (SCHEME.md
+§1).
 
 **Seed lengths.** BIP-39 defines 12, 15, 18, 21 and 24 words; all five are
 accepted, every other count refused. 24 words (256 bits) is the recommendation
