@@ -627,18 +627,30 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
 // Run only when executed directly (tests and the bundle both import main()).
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const argv = process.argv.slice(2);
-	// A failed write to stdout (EPIPE, ENOSPC) is an ASYNC `error` event on the
-	// stream — an uncaught exception, i.e. a stack trace and exit 1 by crash.
-	// `fleet serve` handles its own delivery (serve.ts, deliver()); every
-	// other command gets one line and exit 1 from here.
-	if (!(argv[0] === "fleet" && argv[1] === "serve")) {
-		let reported = false;
-		process.stdout.on("error", (error: NodeJS.ErrnoException) => {
-			if (reported) return;
-			reported = true;
-			process.stderr.write(`bip85kms: error: cannot write to stdout (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
-			process.exitCode = EXIT_FAILED;
-		});
+	// A failed write to stdout OR stderr (EPIPE, ENOSPC) is an ASYNC `error`
+	// event on the stream — an uncaught exception, i.e. a stack trace and
+	// exit 1 by crash.
+	// `fleet serve` handles its own delivery (serve.ts, deliver()), and a
+	// failed write to ITS stderr — the audit line, unless --audit-file — must
+	// keep stopping it before anything is derived: it gets no handler here.
+	// `fleet serve --help` never reaches serve(), so with --help/-h on the
+	// command line it is treated like every other command: ONE line, on the
+	// stream that still works, and exit 1.
+	const isServe = argv[0] === "fleet" && argv[1] === "serve";
+	const asksForHelp = argv.includes("--help") || argv.includes("-h");
+	/** The first stream whose write failed: it decides the exit code, whatever the command's own verdict. */
+	let failed: "stdout" | "stderr" | null = null;
+	if (!isServe || asksForHelp) {
+		const watch = (stream: NodeJS.WriteStream, name: "stdout" | "stderr", other: NodeJS.WriteStream): void => {
+			stream.on("error", (error: NodeJS.ErrnoException) => {
+				if (failed !== null) return; // already reported — possibly INTO this stream
+				failed = name;
+				other.write(`bip85kms: error: cannot write to ${name} (${oneLine(String(error.code ?? error.name))}); the output is incomplete\n`);
+				process.exitCode = EXIT_FAILED;
+			});
+		};
+		watch(process.stdout, "stdout", process.stderr);
+		watch(process.stderr, "stderr", process.stdout);
 	}
 	const io: CliIo = {
 		stdin: process.stdin,
@@ -649,7 +661,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	};
 	main(argv, io).then(
 		(code) => {
-			process.exitCode = code;
+			// A failed write outlives the command's own verdict.
+			process.exitCode = failed === null ? code : EXIT_FAILED;
 			// Do not linger on a stdin that was never closed.
 			process.stdin.pause();
 		},

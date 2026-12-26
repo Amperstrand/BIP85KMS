@@ -6,7 +6,7 @@
  * All seeds here are PUBLISHED BIP-39 test mnemonics.
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -931,6 +931,36 @@ function runCli(args: string[], input?: string) {
 	return spawnSync(TSX, ["src/cli.ts", ...args], { cwd: REPO, input, encoding: "utf8", timeout: 60_000 });
 }
 
+/**
+ * Runs the CLI as a client that is GONE would leave it: the read end of
+ * `closed` is destroyed on this side before the child writes. Reports what
+ * the other streams carried, and whether the child died of an uncaught
+ * exception: NODE_OPTIONS makes Node write a diagnostic report into
+ * `reports` if it does — with stderr dead, that file is the only place a
+ * crash shows.
+ */
+async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" | "stderr")[], reports: string) {
+	const child = spawn(TSX, ["src/cli.ts", ...args], {
+		cwd: REPO,
+		stdio: ["ignore", "pipe", "pipe"],
+		env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() },
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout.setEncoding("utf8");
+	child.stdout.on("data", (chunk: string) => {
+		stdout += chunk;
+	});
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk: string) => {
+		stderr += chunk;
+	});
+	// The client goes away BEFORE the child writes.
+	for (const stream of closed) child[stream].destroy();
+	const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
+	return { status, stdout, stderr, crashed: readdirSync(reports).length > 0 };
+}
+
 describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () => {
 	it("fleet index", () => {
 		const result = runCli(["fleet", "index", "--purpose", "root_pw", "--id", "mac:020000000002"]);
@@ -1021,6 +1051,41 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 		const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
 		expect(status).toBe(1);
 		expect(stderr.trimEnd()).toBe("bip85kms: error: cannot write to stdout (EPIPE); the output is incomplete");
+	});
+
+	/** A fresh directory for Node's diagnostic reports (see runCliWithClosedPipe). */
+	const reportsDir = (): string => {
+		const reports = tmpPath("reports");
+		mkdirSync(reports);
+		return reports;
+	};
+
+	it("`fleet serve --help` to a closed stdout: one line and exit 1 like every other command — not an unhandled-error report", async () => {
+		for (const flag of ["--help", "-h"]) {
+			const run = await runCliWithClosedPipe(["fleet", "serve", flag], ["stdout"], reportsDir());
+			expect(run.crashed, flag).toBe(false);
+			expect(run.status, flag).toBe(1);
+			expect(run.stderr.trimEnd(), flag).toBe("bip85kms: error: cannot write to stdout (EPIPE); the output is incomplete");
+			expect(run.stdout, flag).toBe("");
+		}
+	});
+
+	it("a stderr nobody reads any more (the client is gone) does not kill the command: the report goes to stdout, exit 1, no crash", async () => {
+		const seed = tmpFile("spawn-stderr-gone.seed", SEED);
+		const run = await runCliWithClosedPipe(["fleet", "root", "--seed-file", seed], ["stderr"], reportsDir());
+		// The fingerprint first; the published-test-seed warning was lost with stderr, and that is reported.
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe(`${TEST_ROOT_12}\nbip85kms: error: cannot write to stderr (EPIPE); the output is incomplete\n`);
+		expect(run.stderr).toBe("");
+	});
+
+	it("both pipes gone: exit 1 without a crash — the report of the failed stdout write survives the dead stderr", async () => {
+		const run = await runCliWithClosedPipe(["fleet", "index", "--purpose", "root_pw", "--id", "mac:020000000002"], ["stdout", "stderr"], reportsDir());
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe("");
+		expect(run.stderr).toBe("");
 	});
 
 	it("fleet check exits 1 on an empty registry and when no Wi-Fi network is named; 0 only when it could check everything", () => {
