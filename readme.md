@@ -163,6 +163,28 @@ secrets — and fails closed (exit 1), naming both identifiers, the purpose and
 the first free `#n` suffix for the newer one. It is a consumer-side safety net;
 derivation itself never consults a registry.
 
+**It is also the only defence against a *forced* collision**, so it never
+passes on a check it could not perform:
+
+* The index is unkeyed. Anyone who can get an identifier of their choosing
+  into the registry can pick one that lands on a device's index — the odds
+  above are for accidental collisions only.
+* So `fleet check` also **exits 1** when the registry export is **empty** (an
+  empty or failed export checks nothing) and when no `--wifi-net` was given:
+  then every `wifi:<net>` purpose went unchecked. It names what it could not
+  check and why, and the summary carries `"unchecked": ["wifi"]`.
+
+```sh
+$ bip85kms fleet check --ids registry.jsonl
+bip85kms: error: fleet check cannot pass — NOT checked: wifi:<net> (no --wifi-net was given); …
+$ echo $?
+1
+```
+
+**Gate identity registration on it.** No identifier is added to the registry
+— and no device is provisioned from one — unless `fleet check` **exits `0`**
+over the complete registry with every Wi-Fi network named.
+
 ## Security
 
 * **The mnemonic is the whole secret.** Protect the seed file (mode 0400, a

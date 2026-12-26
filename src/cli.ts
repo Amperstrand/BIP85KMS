@@ -26,6 +26,7 @@ import {
 	FleetError,
 	fleetIndex,
 	parseFleetRequest,
+	purposeFamilyLabel,
 	serializeFleetResponse,
 	validateCheckPurposes,
 	validateFleetIdRecord,
@@ -123,6 +124,17 @@ entries would derive the same PATH, i.e. the same secret: the same purpose for
 two identifiers, or two purposes that share a path shape (the HEX family:
 wifi, provision_key, wg, wg_psk, ssh_hostkey, age). For each collision it
 prints the first free suffix for the NEWER identifier (record it as idx_bump).
+
+It ALSO exits 1 — it never passes on a check it could not perform — when
+  - the registry holds no identifier (an empty or failed export), or
+  - a purpose family went unchecked: without --wifi-net every wifi:<net>
+    purpose of every identifier is unchecked. The summary then carries
+    "unchecked": ["wifi"] and ok=false.
+That matters because the index rule is UNKEYED: anyone who can get an
+identifier of their choosing into the registry can force a collision with a
+device. This check is the only defence, so it has to cover the WHOLE
+registry: run it, with every Wi-Fi network named, before any identifier is
+registered, and register nothing unless it exits 0.
 
 This is a consumer-side safety net, NOT part of derivation: derivation is
 stateless and never consults a registry. It reads identifiers only — no seed,
@@ -356,26 +368,32 @@ function cmdFleetCheck(args: readonly string[], io: CliIo): Promise<number> {
 		const purposes = defaultCheckPurposes(wifiNets);
 		validateCheckPurposes(purposes);
 		const result = checkFleetIds(entries, purposes);
-		// Collisions first (the verdict), then the summary line and notes.
-		if (!result.ok) {
-			for (const collision of result.collisions) {
-				const kind = collision.samePurpose ? `purpose ${collision.older.purpose}` : "a shared path";
-				const suggestion = collision.suggestion
-					? `fix: move the newer identifier to ${collision.suggestion.id}#${collision.suggestion.idxBump} (record idx_bump: ${collision.suggestion.idxBump})`
-					: "fix: no free suffix found";
-				io.stderr.write(
-					`collision on ${kind}: ${collision.older.id} (line ${collision.older.line}, ${collision.older.purpose}) and ${collision.newer.id} (line ${collision.newer.line}, ${collision.newer.purpose}) both derive ${collision.path} — ${suggestion}\n`,
-				);
-			}
+		// Collisions first (the verdict), then what could not be checked, then the summary.
+		for (const collision of result.collisions) {
+			const kind = collision.samePurpose ? `purpose ${collision.older.purpose}` : "a shared path";
+			const suggestion = collision.suggestion
+				? `fix: move the newer identifier to ${collision.suggestion.id}#${collision.suggestion.idxBump} (record idx_bump: ${collision.suggestion.idxBump})`
+				: "fix: no free suffix found";
+			io.stderr.write(
+				`collision on ${kind}: ${collision.older.id} (line ${collision.older.line}, ${collision.older.purpose}) and ${collision.newer.id} (line ${collision.newer.line}, ${collision.newer.purpose}) both derive ${collision.path} — ${suggestion}\n`,
+			);
+		}
+		// A purpose family that went unchecked is a refusal, not a note: the
+		// index rule is unkeyed, so a collision can be forced, and this check
+		// passing is what lets an identifier be registered.
+		if (result.unchecked.length > 0) {
+			const notChecked = result.unchecked
+				.map((family) => `${purposeFamilyLabel(family)} (${family === "wifi" && wifiNets.length === 0 ? "no --wifi-net was given" : "not in the purpose set"})`)
+				.join(", ");
+			io.stderr.write(
+				`bip85kms: error: fleet check cannot pass — NOT checked: ${notChecked}; the collision test covered ${purposes.join(", ")} only. Name every Wi-Fi network the fleet uses with --wifi-net <name> (repeatable), and register an identifier only on a fleet check that exits 0\n`,
+			);
 		}
 		if (values.has("json")) io.stdout.write(`${JSON.stringify(result)}\n`);
 		else {
 			io.stdout.write(
-				`${JSON.stringify({ ok: result.ok, identifiers: result.identifiers, entries: result.entries, purposes_checked: purposes.length, collisions: result.collisions.length, collision_probability: result.collisionProbability })}\n`,
+				`${JSON.stringify({ ok: result.ok, identifiers: result.identifiers, entries: result.entries, purposes_checked: purposes.length, unchecked: result.unchecked, collisions: result.collisions.length, collision_probability: result.collisionProbability })}\n`,
 			);
-		}
-		if (wifiNets.length === 0) {
-			io.stderr.write("note: no --wifi-net given; wifi:<net> purposes were NOT checked\n");
 		}
 		return result.ok ? EXIT_OK : EXIT_FAILED;
 	};

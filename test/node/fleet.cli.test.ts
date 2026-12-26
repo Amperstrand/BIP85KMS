@@ -540,6 +540,66 @@ describe("cli (in-process)", () => {
 		}
 	});
 
+	const CLEAN = '{"id": "mac:00000001105e"}\n{"id": "mac:00000001c2b0", "idx_bump": 1}\n';
+
+	it("fleet check: the normal path is unchanged — a clean registry with every network named exits 0 in silence", async () => {
+		const clean = tmpFile("ids-clean.jsonl", CLEAN, 0o600);
+		const good = makeIo();
+		expect(await main(["fleet", "check", "--ids", clean, "--wifi-net", "fleet,guest"], good.io)).toBe(0);
+		expect(JSON.parse(good.out())).toMatchObject({ ok: true, identifiers: 2, collisions: 0, unchecked: [] });
+		expect(good.err()).toBe("");
+		// from stdin, --json: the full result, still nothing on stderr
+		const json = makeIo(CLEAN);
+		expect(await main(["fleet", "check", "--ids", "-", "--json", "--wifi-net", "fleet,guest"], json.io)).toBe(0);
+		expect(JSON.parse(json.out())).toMatchObject({ ok: true, entries: 18, unchecked: [], collisions: [] });
+		expect(json.err()).toBe("");
+	});
+
+	it("fleet check: an empty registry exits 1 — an empty or failed export passes nothing", async () => {
+		for (const [name, text] of [
+			["an empty file", ""],
+			["blank lines only", "\n\n  \n"],
+		] as const) {
+			const empty = tmpFile("ids-empty.jsonl", text, 0o600);
+			for (const argv of [
+				["fleet", "check", "--ids", empty, "--wifi-net", "fleet"],
+				["fleet", "check", "--ids", empty, "--wifi-net", "fleet", "--json"],
+			]) {
+				const { io, out, err } = makeIo();
+				expect(await main(argv, io), `${name}: ${argv.join(" ")}`).toBe(1);
+				expect(out(), name).toBe("");
+				expect(err(), name).toMatch(/^bip85kms: error: the registry export holds no identifiers: nothing was checked\n$/);
+			}
+		}
+		// empty stdin is an empty registry too
+		const { io, out, err } = makeIo("");
+		expect(await main(["fleet", "check", "--ids", "-", "--wifi-net", "fleet"], io)).toBe(1);
+		expect(out()).toBe("");
+		expect(err()).toMatch(/holds no identifiers/);
+	});
+
+	it("fleet check: no --wifi-net while wifi purposes exist exits 1 and names them, with the reason", async () => {
+		const clean = tmpFile("ids-clean.jsonl", CLEAN, 0o600);
+		const plain = makeIo();
+		expect(await main(["fleet", "check", "--ids", clean], plain.io)).toBe(1);
+		// the summary is still printed — with the verdict and the gap
+		expect(JSON.parse(plain.out())).toMatchObject({ ok: false, identifiers: 2, unchecked: ["wifi"], collisions: 0 });
+		expect(plain.err()).toContain("NOT checked: wifi:<net> (no --wifi-net was given)");
+		expect(plain.err()).toContain("the collision test covered root_pw, ssh_hostkey, wg, wg_psk, nostr, provision_key, age only");
+		expect(plain.err()).toMatch(/register an identifier only on a fleet check that exits 0\n$/);
+		// the machine-readable summaries say the same
+		const summary = makeIo();
+		expect(await main(["fleet", "check", "--ids", clean], summary.io)).toBe(1);
+		expect(JSON.parse(summary.out())).toMatchObject({ ok: false, identifiers: 2, unchecked: ["wifi"], collisions: 0 });
+		const full = makeIo();
+		expect(await main(["fleet", "check", "--ids", clean, "--json"], full.io)).toBe(1);
+		expect(JSON.parse(full.out())).toMatchObject({ ok: false, unchecked: ["wifi"], collisions: [] });
+		// naming one network covers the family: the same registry now passes
+		const named = makeIo();
+		expect(await main(["fleet", "check", "--ids", clean, "--wifi-net", "fleet"], named.io)).toBe(0);
+		expect(named.err()).toBe("");
+	});
+
 	it("fleet check: exit 1 on a planted duplicate, naming both identifiers and the purpose and the fix", async () => {
 		const dirty = tmpFile(
 			"ids-dirty.jsonl",
@@ -547,28 +607,21 @@ describe("cli (in-process)", () => {
 			0o600,
 		);
 		const bad = makeIo();
-		expect(await main(["fleet", "check", "--ids", dirty], bad.io)).toBe(1);
+		expect(await main(["fleet", "check", "--ids", dirty, "--wifi-net", "fleet"], bad.io)).toBe(1);
 		// Line numbers are physical lines of the registry export.
 		expect(bad.err()).toContain(
 			"collision on purpose root_pw: mac:00000001105e (line 3, root_pw) and mac:00000001c2b0 (line 4, root_pw) both derive m/83696968'/707764'/20'/528090723'",
 		);
 		expect(bad.err()).toContain("fix: move the newer identifier to mac:00000001c2b0#1 (record idx_bump: 1)");
-		expect(bad.err()).toContain("no --wifi-net given; wifi:<net> purposes were NOT checked");
-		expect(JSON.parse(bad.out()).ok).toBe(false);
-
-		const clean = tmpFile(
-			"ids-clean.jsonl",
-			'{"id": "mac:00000001105e"}\n{"id": "mac:00000001c2b0", "idx_bump": 1}\n',
-			0o600,
-		);
-		const good = makeIo();
-		expect(await main(["fleet", "check", "--ids", clean, "--wifi-net", "fleet,guest"], good.io)).toBe(0);
-		expect(JSON.parse(good.out())).toMatchObject({ ok: true, identifiers: 2, collisions: 0 });
-		expect(good.err()).toBe("");
-		const json = makeIo(readFileSync(clean, "utf8"));
-		expect(await main(["fleet", "check", "--ids", "-", "--json"], json.io)).toBe(0);
-		expect(JSON.parse(json.out())).toMatchObject(// No --wifi-net here: 2 identifiers x 7 fixed purposes.
-		{ ok: true, entries: 14, sharedSpaces: ["m/83696968'/128169'/32'/{idx}'"] });
+		expect(bad.err()).not.toContain("NOT checked"); // every family was covered: the collision is the only reason
+		expect(JSON.parse(bad.out())).toMatchObject({ ok: false, unchecked: [] });
+		expect(JSON.parse(bad.out()).collisions).toBe(1);
+		// without the networks named the same registry reports BOTH reasons
+		const both = makeIo();
+		expect(await main(["fleet", "check", "--ids", dirty], both.io)).toBe(1);
+		expect(both.err()).toContain("collision on purpose root_pw: mac:00000001105e");
+		expect(both.err()).toContain("NOT checked: wifi:<net> (no --wifi-net was given)");
+		expect(JSON.parse(both.out())).toMatchObject({ ok: false, unchecked: ["wifi"] });
 	});
 
 	it("help states the standards, the convention, the stateless idea, the seed lengths and that check is not part of derivation", async () => {
@@ -592,6 +645,11 @@ describe("cli (in-process)", () => {
 		await main(["help", "fleet", "check"], check.io);
 		expect(check.out()).toContain("IDENTIFIERS ONLY");
 		expect(check.out()).toContain("NOT part of derivation");
+		// the help says the check is the only defence, and when it exits 1
+		expect(check.out()).toContain("the only defence");
+		expect(check.out()).toContain("the registry holds no identifier");
+		expect(check.out()).toContain('"unchecked": ["wifi"]');
+		expect(check.out()).toContain("register nothing unless it exits 0");
 		const index = makeIo();
 		await main(["help", "fleet", "index"], index.io);
 		expect(index.out()).toContain("Needs NO seed");
@@ -647,6 +705,21 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 	it("exits 2 on a usage error and 1 on a refusal", () => {
 		expect(runCli(["fleet", "nope"]).status).toBe(2);
 		expect(runCli(["fleet", "derive", "--seed-file", "/nonexistent/seed", "--request", "-"], REQUEST).status).toBe(1);
+	});
+
+	it("fleet check exits 1 on an empty registry and when no Wi-Fi network is named; 0 only when it could check everything", () => {
+		const clean = tmpFile("spawn-ids.jsonl", '{"id": "mac:020000000001"}\n', 0o600);
+		const empty = runCli(["fleet", "check", "--ids", tmpFile("spawn-ids-empty.jsonl", "\n", 0o600), "--wifi-net", "fleet"]);
+		expect(empty.status).toBe(1);
+		expect(empty.stdout).toBe("");
+		expect(empty.stderr).toMatch(/holds no identifiers: nothing was checked/);
+		const unnamed = runCli(["fleet", "check", "--ids", clean]);
+		expect(unnamed.status).toBe(1);
+		expect(unnamed.stderr).toContain("NOT checked: wifi:<net> (no --wifi-net was given)");
+		const named = runCli(["fleet", "check", "--ids", clean, "--wifi-net", "fleet"]);
+		expect(named.status).toBe(0);
+		expect(JSON.parse(named.stdout)).toMatchObject({ ok: true, unchecked: [] });
+		expect(named.stderr).toBe("");
 	});
 });
 

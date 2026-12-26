@@ -73,6 +73,7 @@ export const FLEET_PURPOSE_PATTERN = new RegExp(
 export type FleetErrorCode =
 	| "BAD_PURPOSE"
 	| "BAD_ID"
+	| "EMPTY_REGISTRY"
 	| "TOO_LARGE"
 	| "EMPTY"
 	| "NOT_UTF8"
@@ -140,8 +141,18 @@ export function purposeFamily(purpose: string): string {
  * Purposes that share a BIP-85 path shape (everything on HEX, 32 bytes) draw
  * from the SAME space, so count n * (number of such purposes in use). A
  * collision means two entries derive the same bytes: resolve it by moving the
- * newer identifier to `id#1` (then `#2`, ...) — see check.ts. `fleet check`
- * is the consumer-side safety net for exactly this.
+ * newer identifier to `id#1` (then `#2`, ...) — see check.ts.
+ *
+ * THE RULE IS UNKEYED, SO A COLLISION CAN ALSO BE FORCED. Anyone can compute
+ * the index of any (purpose, identifier) pair, so an adversary who can get an
+ * identifier of their choosing into the registry can search for one that
+ * lands on a target device's index (seconds on one core) and thereby share
+ * that device's secret. The accidental odds above say nothing about that
+ * case. `fleet check` (check.ts) is the ONLY defence: it must be run over the
+ * COMPLETE registry — every identifier and every purpose family — before any
+ * identifier is registered or provisioned, and it fails closed (exit 1) on a
+ * collision, on an empty registry and whenever a purpose family went
+ * unchecked.
  */
 export function fleetIndex(purpose: string, id: string): number {
 	if (!isFleetPurpose(purpose)) {

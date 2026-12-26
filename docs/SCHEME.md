@@ -126,14 +126,38 @@ The HEX purposes share one path shape, hence one index space: count
 `n × (HEX purposes in use)`. A collision means two entries derive the same
 bytes — the same secret serving two roles.
 
-`fleet check --ids FILE` reads a registry export (JSON Lines, one
-`{"id": "mac:…", "idx_bump": 1}` per line, in registry order; `idx_bump`
-optional, other keys ignored) and **identifiers only** — no seed, no secrets.
-It fails closed (exit 1) naming both identifiers, the purpose and the path
-when any two entries would derive the same path, and prints the first free
-suffix for the newer identifier: record it as `idx_bump`. The derivation
-itself never consults a registry; a bumped identifier is simply a different
-`id` string and therefore a different index.
+**Accidental and forced collisions.** The table is the *accidental* case. The
+index rule is unkeyed, so it says nothing about an adversary: anyone can
+compute the index of any (purpose, identifier) pair, so someone who can get
+an identifier of their choosing into the registry — a device they control, a
+forged entry — can search for an identifier that lands on a target device's
+index under a chosen purpose (seconds on one core) and would then be handed
+that device's secret. `fleet check` is the **only** defence against that.
+That is why it has to cover the whole registry, and why it never passes on a
+check it could not perform.
+
+`fleet check --ids FILE [--wifi-net NAME]...` reads a registry export (JSON
+Lines, one `{"id": "mac:…", "idx_bump": 1}` per line, in registry order;
+`idx_bump` optional, other keys ignored) and **identifiers only** — no seed,
+no secrets. It **fails closed (exit 1)** when:
+
+1. **A collision.** Any two entries would derive the same path. It names both
+   identifiers, the purpose and the path, and prints the first free suffix
+   for the newer identifier: record it as `idx_bump`.
+2. **An empty registry.** The export holds no identifier. An empty or failed
+   export checks nothing, so it passes nothing.
+3. **An unchecked purpose family.** Without `--wifi-net`, *every* `wifi:<net>`
+   purpose of every identifier is unchecked. The summary then carries
+   `"unchecked": ["wifi"]` and `"ok": false`.
+
+**The gate.** Registering an identity — adding an identifier to the
+registry, and provisioning a device from it — must be gated on a `fleet
+check` that **exits `0`** over the complete registry with every Wi-Fi
+network named. A check that was not run, that exited `1`, or that ran
+without the Wi-Fi networks is not a pass.
+
+The derivation itself never consults a registry; a bumped identifier is
+simply a different `id` string and therefore a different index.
 
 ## 5. Request  (CONVENTION)
 

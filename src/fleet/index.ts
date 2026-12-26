@@ -38,6 +38,8 @@ export type { KeySource } from "./source";
 export {
 	checkFleetIds,
 	defaultCheckPurposes,
+	purposeFamilyLabel,
+	uncheckedFamilies,
 	validateCheckPurposes,
 	validateFleetIdRecord,
 } from "./check";

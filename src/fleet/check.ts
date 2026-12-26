@@ -16,10 +16,20 @@
  *     m/83696968'/128169'/32'/{idx}', so identifier A's Wi-Fi PSK could equal
  *     identifier B's WireGuard key. rarer and less severe, but still one
  *     secret serving two roles, so it is refused too.
+ *
+ * IT FAILS CLOSED, ALWAYS. The index rule is unkeyed (scheme.ts), so this
+ * check is the only defence against a collision — accidental or FORCED by
+ * someone who can choose a registry identifier. A run that could not do its
+ * job therefore never passes:
+ *   - an empty registry throws EMPTY_REGISTRY (nothing was checked);
+ *   - a purpose family that is not in `purposes` is reported in
+ *     `unchecked` and makes `ok` false (`wifi:<net>` needs its network
+ *     names; a fixed purpose left out is unchecked too).
+ * `ok` is true only when every family was checked AND no collision was found.
  */
 
-import { FLEET_FIXED_PURPOSES, FleetError, fleetIndex, isFleetId, isFleetPurpose, splitFleetId } from "./scheme";
-import { purposeDefinition } from "./purposes";
+import { FLEET_FIXED_PURPOSES, FleetError, fleetIndex, isFleetId, isFleetPurpose, purposeFamily, splitFleetId } from "./scheme";
+import { FLEET_PURPOSES, purposeDefinition } from "./purposes";
 
 /** One identifier as a registry lists it (`--ids` JSON lines), before validation. */
 export type FleetIdRecord = Record<string, unknown>;
@@ -48,6 +58,7 @@ export interface FleetCollision {
 }
 
 export interface FleetCheckResult {
+	/** True ONLY when every purpose family was checked and no collision was found. */
 	readonly ok: boolean;
 	/** Distinct identifiers checked. */
 	readonly identifiers: number;
@@ -55,6 +66,12 @@ export interface FleetCheckResult {
 	readonly purposes: readonly string[];
 	/** identifiers x purposes. */
 	readonly entries: number;
+	/**
+	 * Purpose families of the scheme that `purposes` did NOT cover (scheme
+	 * order), e.g. `["wifi"]` when no network name was given. Whatever the
+	 * collision search found, these went unchecked — so `ok` is false.
+	 */
+	readonly unchecked: readonly string[];
 	/** Path shapes that hold more than one purpose. */
 	readonly sharedSpaces: readonly string[];
 	/** Worst-case probability of at least one collision, given the counts. */
@@ -118,11 +135,37 @@ export function validateCheckPurposes(purposes: readonly string[]): void {
 }
 
 /**
+ * The purpose families of the scheme that `purposes` does not cover, in
+ * scheme order. `wifi` is unchecked unless at least one `wifi:<net>` is
+ * listed; a fixed purpose is unchecked unless it is listed by name.
+ */
+export function uncheckedFamilies(purposes: readonly string[]): string[] {
+	const covered = new Set(purposes.map(purposeFamily));
+	return FLEET_PURPOSES.filter((definition) => !covered.has(definition.name)).map((definition) => definition.name);
+}
+
+/** A purpose family as the purpose grammar spells it: the open family `wifi` is `wifi:<net>`. */
+export function purposeFamilyLabel(family: string): string {
+	return family === "wifi" ? "wifi:<net>" : family;
+}
+
+/**
  * Runs the collision test. `entries` must already be validated and in
  * registry order (the order decides which entry of a pair is "newer").
+ *
+ * Throws EMPTY_REGISTRY for an empty registry. The result's `ok` is false
+ * whenever a collision was found OR a purpose family went unchecked
+ * (`unchecked`).
  */
 export function checkFleetIds(entries: readonly FleetRegistryEntry[], purposes: readonly string[]): FleetCheckResult {
 	validateCheckPurposes(purposes);
+
+	// An empty registry proves nothing. A failed or empty export must never
+	// pass the gate that protects every identifier.
+	if (entries.length === 0) {
+		throw new FleetError("EMPTY_REGISTRY", "the registry export holds no identifiers: nothing was checked");
+	}
+	const unchecked = uncheckedFamilies(purposes);
 
 	// The same identifier listed twice is a registry error, not a hash collision.
 	const byId = new Map<string, number>();
@@ -185,10 +228,11 @@ export function checkFleetIds(entries: readonly FleetRegistryEntry[], purposes: 
 	const probability = 1 - Math.exp((-k * (k - 1)) / (2 * 2 ** 31));
 
 	return {
-		ok: collisions.length === 0,
+		ok: collisions.length === 0 && unchecked.length === 0,
 		identifiers: entries.length,
 		purposes,
 		entries: entries.length * purposes.length,
+		unchecked,
 		sharedSpaces,
 		collisionProbability: probability,
 		collisions,
