@@ -9,7 +9,7 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bech32 } from "bech32";
@@ -255,14 +255,20 @@ describe("OpenSSH Ed25519 private key file (PROTOCOL.key, unencrypted)", () => {
 
 	describe.skipIf(!hasSshKeygen)("verified with the real ssh-keygen", () => {
 		it("ssh-keygen -y reads the file and prints exactly our public line", () => {
+			// The files hold private keys (of the published test seed). This directory is removed
+			// again whatever happens below: it used to be left behind once per test run.
 			const dir = mkdtempSync(join(tmpdir(), "bip85kms-ossh-"));
-			for (const comment of ["", "host", "a-longer-comment"]) {
-				const file = join(dir, `key_${comment.length}`);
-				const k = opensshEd25519FromSeed(seed, comment);
-				writeFileSync(file, k.privateKeyFile, { mode: 0o600 });
-				chmodSync(file, 0o600);
-				const printed = execFileSync("ssh-keygen", ["-y", "-f", file], { encoding: "utf8" }).trim();
-				expect(printed).toBe(k.publicKeyLine);
+			try {
+				for (const comment of ["", "host", "a-longer-comment"]) {
+					const file = join(dir, `key_${comment.length}`);
+					const k = opensshEd25519FromSeed(seed, comment);
+					writeFileSync(file, k.privateKeyFile, { mode: 0o600 });
+					chmodSync(file, 0o600);
+					const printed = execFileSync("ssh-keygen", ["-y", "-f", file], { encoding: "utf8" }).trim();
+					expect(printed).toBe(k.publicKeyLine);
+				}
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
 			}
 		});
 	});
