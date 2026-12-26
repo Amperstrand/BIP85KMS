@@ -79,15 +79,18 @@ For development, `npx tsx src/cli.ts …` runs the same thing from source.
 Every command exits `0` on success, `1` on a refusal or a mismatch, or `2`
 on a malformed argument or pin.
 
-| exit   | meaning                       | examples                                                                                                                                                                                                                |
-|--------|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `0`    | success                       | the request was served; `fleet root` printed the fingerprint; `fleet check` found no collision and could check every purpose                                                                                            |
-| `1`    | refusal or mismatch           | a seed file that is not `0400`; a seed that is not the pinned one; a request the schema refuses; a `fleet check` that found a collision or left a purpose unchecked; a file or stream that could not be read or written |
-| `2`    | malformed argument or pin     | an unknown, missing or malformed argument; an `--expect-root` that is not 8 hex digits; a `--wifi-net` that is not a network name, or names a network twice                                                             |
+| exit   | meaning                       | examples                                                                                                                                                                                                                                                             |
+|--------|-------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0`    | success                       | the request was served; `fleet root` printed the fingerprint; `fleet check` found no collision and could check every purpose                                                                                                                                         |
+| `1`    | refusal or mismatch           | a seed file that is not `0400`; a seed that is not the pinned one; a request the schema refuses; a `fleet check` that found a collision or left a purpose unchecked; a file or stream that could not be read or written; an audit line `fleet serve` could not write |
+| `2`    | malformed argument or pin     | an unknown, missing or malformed argument; an `--expect-root` that is not 8 hex digits; a `--wifi-net` that is not a network name, or names a network twice                                                                                                          |
 
 `--help` is a success. A failed write to stdout or stderr (a closed pipe, a
-full disk) is one line on the other stream and exit `1` — never a stack
-trace; `fleet serve` reports a response it could not deliver itself (below).
+full disk, a read-only descriptor) is exit `1` — never a stack trace. It is
+also one line on the other stream, except on stdout when stdout is not a
+terminal: there the line would be read as data (a fingerprint, a response, a
+JSON summary), so only the exit code says it. `fleet serve` holds every rule
+itself (below).
 
 ### The seed
 
@@ -176,7 +179,8 @@ fingerprint differs is refused before the request is read.
 ### `fleet serve` — the KMS behind SSH
 
 One process serves one request: stdin → request, stdout → response, exit `0`;
-otherwise exit `1` with a one-line message. No prompts, no network, no state.
+otherwise exit `1` with a one-line message, on the stream that still works.
+No prompts, no network, no state.
 
 ```
 restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>
@@ -217,12 +221,23 @@ bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35Qwg
 * **sshd forwards a forced command's stderr to the client**, so an audit line
   on stderr is seen by the caller, not kept on the server. For a server-side
   trail, add `--audit-file PATH`: the line is appended there instead (created
-  `0600`), and if the file cannot be opened — or already exists with a mode
-  that lets group or other read it (`chmod 0600` it) — serving is refused.
-* **The audit line is written before the response is released**, so a
-  release can never go unrecorded. If stdout then refuses the response
-  (the client's pipe closed, a full disk), that is one line on stderr and
-  exit `1` — never a stack trace, never a second audit line.
+  `0600`). The file is opened for appending before the request is read; if it
+  cannot be — it is a directory or a symlink, it is not writable, or it
+  already exists with a mode that lets group or other read it (`chmod 0600`
+  it) — serving is refused.
+* **No response without an audit line.** The line is *written* before the
+  response is released, in either mode: the write to stderr is awaited like
+  the response itself is, and the audit file must take every byte of it. When
+  that fails — the client's pipe closed, a full disk, a filesystem that went
+  read-only — **no response is released**: the exit code is `1`, and one line
+  on the stream that still works says so. Never a stack trace.
+* **`/dev/null` is not an audit target.** stderr redirected there
+  (`2>/dev/null`, or descriptor 2 closed at exec — Node re-opens it on
+  `/dev/null`) would throw the line away, so `fleet serve` refuses and names
+  `--audit-file`. `--audit-file /dev/null` is refused for the same reason.
+* If stdout refuses the *response* after its audit line was written, that is
+  one line on stderr and exit `1` — the release is on record; a second audit
+  line is never written.
 
 ### `fleet check` — collision test over identifiers
 
@@ -278,7 +293,9 @@ over the complete registry with every Wi-Fi network named.
 * **Unlogged by design.** No value is ever written to stderr, the audit line or
   an error message. Refusals name the rule that was broken, never the request.
 * **Fail closed.** An insecure seed file, an unknown scheme, a malformed
-  request, an unwritable audit file: each is a refusal, never a fallback.
+  request, an audit file that cannot be opened, an audit line that could not
+  be written, an audit target that is `/dev/null`: each is a refusal, never a
+  fallback.
 * **The seed is pinned.** A deployment names its fleet seed by the master
   fingerprint (`--expect-root`) and refuses to derive from any other.
 * **A published test mnemonic is recognised and warned about.** Every vector in

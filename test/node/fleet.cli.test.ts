@@ -18,7 +18,7 @@ import { main, readBoundedFile } from "../../src/cli";
 import { FLEET_MAX_REQUEST_BYTES, FleetError } from "../../src/fleet";
 import { fleetMasterFromSeedText } from "../../src/fleet/mnemonic";
 import { MAX_SEED_FILE_BYTES, openSeedFileSource, readSeedFile } from "../../src/fleet/node/seed-file-source";
-import { callerAddress, callerKeyFingerprint, serve } from "../../src/fleet/node/serve";
+import { callerAddress, callerKeyFingerprint, serve, type ServeIo } from "../../src/fleet/node/serve";
 import type { KeySource } from "../../src/fleet/source";
 import { TEST_MNEMONIC_12, TEST_MNEMONIC_24, TEST_ROOT_12, TEST_ROOT_24 } from "./helpers";
 
@@ -91,13 +91,11 @@ const errorOf = (fn: () => unknown): FleetError => {
 	throw new Error("expected a refusal");
 };
 
-type Io = ReturnType<typeof makeIo>["io"];
-
-/** Opens the seed file exactly as the CLI does: warnings go to that CLI's stderr. */
+/** Opens the seed file exactly as the CLI does: warnings go to that CLI's stderr — through serve(), which watches every line written there. */
 const openSeed =
-	(path: string, io: Io) =>
-	(): KeySource =>
-		openSeedFileSource(path, { warn: (message) => void io.stderr.write(`${message}\n`) });
+	(path: string, io: ServeIo) =>
+	(warn: (message: string) => void = (message) => void io.stderr.write(`${message}\n`)): KeySource =>
+		openSeedFileSource(path, { warn });
 
 // --- seed file rules ---------------------------------------------------------
 
@@ -458,7 +456,7 @@ describe("fleet serve (forced-command mode)", () => {
 		expect(err()).toMatch(/insecure .*mode 0644/);
 	});
 
-	it("every audit line carries root=<the seed's master fingerprint>; root=- means no key source was opened", async () => {
+	it("every audit line carries root=<the seed's master fingerprint>; root=- means nothing was derived", async () => {
 		const served = makeIo(REQUEST);
 		(await serve(openSeed(seed, served.io), served.io)).auditLine;
 		expect(served.err()).toContain(` key=- from=- root=${TEST_ROOT_12} event=derive result=ok source=seed-file `);
@@ -939,12 +937,12 @@ function runCli(args: string[], input?: string) {
  * `reports` if it does — with stderr dead, that file is the only place a
  * crash shows.
  */
-async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" | "stderr")[], reports: string) {
-	const child = spawn(TSX, ["src/cli.ts", ...args], {
-		cwd: REPO,
-		stdio: ["ignore", "pipe", "pipe"],
-		env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() },
-	});
+async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" | "stderr")[], reports: string, input?: string) {
+	const env = { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --report-uncaught-exception --report-directory=${reports}`.trim() };
+	const child =
+		input === undefined
+			? spawn(TSX, ["src/cli.ts", ...args], { cwd: REPO, stdio: ["ignore", "pipe", "pipe"], env })
+			: spawn(TSX, ["src/cli.ts", ...args], { cwd: REPO, stdio: ["pipe", "pipe", "pipe"], env });
 	let stdout = "";
 	let stderr = "";
 	child.stdout.setEncoding("utf8");
@@ -957,6 +955,7 @@ async function runCliWithClosedPipe(args: string[], closed: readonly ("stdout" |
 	});
 	// The client goes away BEFORE the child writes.
 	for (const stream of closed) child[stream].destroy();
+	if (input !== undefined) child.stdin?.end(input);
 	const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
 	return { status, stdout, stderr, crashed: readdirSync(reports).length > 0 };
 }
@@ -1070,13 +1069,23 @@ describe("cli (spawned through tsx: real argv, stdin, stdout, exit code)", () =>
 		}
 	});
 
-	it("a stderr nobody reads any more (the client is gone) does not kill the command: the report goes to stdout, exit 1, no crash", async () => {
+	it("a stderr nobody reads any more (the client is gone) does not kill the command: exit 1, stdout holds ONLY the fingerprint — no diagnostic line in the data stream — and no crash", async () => {
 		const seed = tmpFile("spawn-stderr-gone.seed", SEED);
 		const run = await runCliWithClosedPipe(["fleet", "root", "--seed-file", seed], ["stderr"], reportsDir());
-		// The fingerprint first; the published-test-seed warning was lost with stderr, and that is reported.
+		// The fingerprint, and nothing else: the published-test-seed warning was lost with stderr,
+		// and a report on stdout would be read as data by anything that parses it.
 		expect(run.crashed).toBe(false);
 		expect(run.status).toBe(1);
-		expect(run.stdout).toBe(`${TEST_ROOT_12}\nbip85kms: error: cannot write to stderr (EPIPE); the output is incomplete\n`);
+		expect(run.stdout).toBe(`${TEST_ROOT_12}\n`);
+		expect(run.stderr).toBe("");
+	});
+
+	it("the same for `fleet derive`: stdout holds ONLY the response — a diagnostic line would be read as data; exit 1 carries the failed write", async () => {
+		const seed = tmpFile("spawn-stderr-gone-derive.seed", SEED);
+		const run = await runCliWithClosedPipe(["fleet", "derive", "--seed-file", seed, "--request", "-"], ["stderr"], reportsDir(), REQUEST);
+		expect(run.crashed).toBe(false);
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe(goldenLine());
 		expect(run.stderr).toBe("");
 	});
 

@@ -248,11 +248,11 @@ The path is absolute on purpose: sshd runs a forced command with its own
 
 One process serves one request: stdin → exactly one request (≤ 4096 bytes,
 then EOF, within 10 s); stdout → the response, one line; exit `0` on success,
-`1` with a one-line message on stderr otherwise. The seed is checked before
-stdin is touched, so a misconfigured KMS refuses without a client — including
-a seed that is not the pinned one (`--expect-root`, §1). No prompts, no
-network, no state: sshd is the authenticator and deleting the line is the
-revocation.
+`1` with a one-line message on the stream that still works otherwise. The seed
+is checked before stdin is touched, so a misconfigured KMS refuses without a
+client — including a seed that is not the pinned one (`--expect-root`, §1).
+No prompts, no network, no state: sshd is the authenticator and deleting the
+line is the revocation.
 
 Exactly one **audit line** is written — never a value:
 
@@ -263,8 +263,9 @@ Exactly one **audit line** is written — never a value:
   needs `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
 * `from` is the client address of `SSH_CONNECTION`.
 * `root` is the master fingerprint of the seed that answered (§1). It is `-`
-  exactly when no key source was opened — which is to say nothing was derived.
-  On a pin mismatch it is the fingerprint of the seed that was *found*.
+  exactly when nothing was derived: no key source was opened, or its
+  fingerprint could not be established. On a pin mismatch it is the
+  fingerprint of the seed that was *found*.
 * Fields that would echo a refused request hold `-` unless the value passes
   its grammar on its own.
 * `reason` appears on refusals only (`empty`, `unknown-scheme`,
@@ -274,16 +275,31 @@ Exactly one **audit line** is written — never a value:
 **Where the audit line goes.** By default to stderr — which sshd forwards to
 the *client*. A deployment that needs a server-side audit trail passes
 `--audit-file PATH`: the line is appended there instead (one `write(2)` per
-line, `O_APPEND`, file created `0600`), and if the file cannot be opened,
-serving is refused — never unaudited. A file that already exists is not
-tightened: one that group or other can read is refused too (`chmod 0600`),
+line, `O_APPEND`, file created `0600`). The file is opened for appending
+before the seed is read and before stdin is, and if it cannot be — it is a
+directory or a symlink, it is not writable, or it already exists with a mode
+that lets group or other read it (`chmod 0600`) — serving is refused: never
+unaudited. A pre-existing file is not tightened behind the operator's back,
 because the trail lists every identifier and purpose requested.
 
-**The audit line comes before the response.** A release is recorded before it
-is attempted, so a crash can never leave one unrecorded. If stdout then
-refuses the response — EPIPE, ENOSPC, an asynchronous stream error — that is
-one line on stderr and exit `1`: never a stack trace, never a second audit
-line. `result=ok` therefore means *derived and released to the channel*.
+**`/dev/null` is not an audit target.** A line written there is thrown away.
+Without `--audit-file`, stderr redirected to it (`2>/dev/null`, or descriptor
+2 closed at exec — Node re-opens a closed stdio descriptor on `/dev/null`) is
+refused, as is `--audit-file /dev/null`. It is told by device number, `fstat`
+of the descriptor against `stat` of `/dev/null`: a descriptor has no path.
+
+**The audit line is written before the response — and the response depends on
+it.** A release is recorded before it is attempted, and the record must have
+*landed*: without `--audit-file` the write to stderr is awaited exactly like
+the write of the response to stdout (a real stream reports a failure — EPIPE,
+ENOSPC — afterwards, through the write callback and as an `error` event);
+with it, the audit file must take every byte of the line. When the line could
+not be written, no response is released: the exit code is `1`, and one line on
+the stream that still works says so. Never unaudited, never a stack trace.
+
+If stdout refuses the *response* after its audit line was written, that is one
+line on stderr and exit `1`: never a stack trace, never a second audit line.
+`result=ok` therefore means *derived and released to the channel*.
 
 Threat model: whoever holds the client key can pull **any** identifier's
 secrets. Bind the key with `from=` where possible, keep the KMS host's other
