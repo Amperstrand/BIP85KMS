@@ -20,7 +20,7 @@
  * invocation reports it itself (`fleet serve` — decided from the parsed
  * arguments), and that a report never lands in a data stream.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -544,5 +544,75 @@ describe("fleet serve end to end (spawned through tsx: a real stderr, a real exi
 		expect(inFile.stdout).toBe(onStderr.stdout);
 		expect(inFile.stderr).toBe("");
 		expect(readFileSync(audit, "utf8").trimEnd().split("\n")).toEqual([expect.stringMatching(/^bip85kms-fleet-audit v=1 .* result=ok /)]);
+	});
+});
+
+// --- a REAL failing write on the real descriptor: a full filesystem ------------------
+
+/**
+ * The only way an unprivileged process can make a write(2) to an open regular
+ * file fail for real: a size-limited tmpfs in a user namespace with its own
+ * mount namespace, filled before the audit line is written. Where the kernel
+ * does not allow that, these two cases are skipped.
+ */
+const userNamespace = spawnSync("unshare", ["-Urm", "true"], { stdio: "ignore" });
+const canMountTmpfs = userNamespace.error === undefined && userNamespace.status === 0;
+
+/**
+ * `fleet serve` with its seed and its audit file on a FULL tmpfs. The audit
+ * file is opened fine (serve is started after the disk is full); the audit
+ * write then needs what the filesystem has no room for: `lastPage` says
+ * whether the file's last page is full (the write fails with ENOSPC) or has
+ * 20 bytes left (the write takes those 20 and stops: a short write, no errno).
+ */
+async function serveOnFullTmpfs(lastPage: "full" | "20-bytes-left"): Promise<{ status: number | null; stdout: string; stderr: string }> {
+	const mountPoint = tmpPath("full");
+	mkdirSync(mountPoint);
+	const script = [
+		"set -eu",
+		"umask 077",
+		"page=$(getconf PAGESIZE)",
+		'n=$page; [ "$6" = "20-bytes-left" ] && n=$((page - 20))',
+		'mount -t tmpfs -o size=64k,uid=0,gid=0,mode=0700 none "$1"',
+		'printf "%s\\n" "$2" > "$1/seed" && chmod 0400 "$1/seed"',
+		'head -c "$n" /dev/zero | tr "\\0" x > "$1/audit.log"',
+		// Fill what is left. Running out of space is the point: head fails, and that is fine.
+		'head -c 64k /dev/zero > "$1/filler" 2>/dev/null || true',
+		'exec "$3" "$4" "$5" fleet serve --seed-file "$1/seed" --audit-file "$1/audit.log"',
+	].join("\n");
+	const child = spawn("unshare", ["-Urm", "sh", "-c", script, "sh", mountPoint, QUIET_MNEMONIC, process.execPath, TSX, CLI, lastPage], {
+		cwd: REPO,
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout?.setEncoding("utf8");
+	child.stdout?.on("data", (chunk: string) => {
+		stdout += chunk;
+	});
+	child.stderr?.setEncoding("utf8");
+	child.stderr?.on("data", (chunk: string) => {
+		stderr += chunk;
+	});
+	child.stdin?.end(REQUEST);
+	const status = await new Promise<number | null>((resolve) => child.on("close", resolve));
+	return { status, stdout, stderr };
+}
+
+describe.skipIf(!canMountTmpfs)("fleet serve on a full filesystem (a tmpfs in a user namespace: a real write(2) fails on the real audit descriptor)", () => {
+	it("the audit file's last page is full — the append has no room (ENOSPC): no response, exit 1, one line on stderr", async () => {
+		const run = await serveOnFullTmpfs("full");
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe("");
+		expect(run.stderr).toMatch(/^bip85kms: error: cannot write the audit line to ".*audit\.log" \(ENOSPC\); refusing to serve unaudited\n$/);
+	});
+
+	it("20 bytes left in the last page — the write takes them and stops (a short write): no response, exit 1, one line on stderr", async () => {
+		const run = await serveOnFullTmpfs("20-bytes-left");
+		expect(run.status).toBe(1);
+		expect(run.stdout).toBe("");
+		expect(run.stderr).toMatch(
+			new RegExp(`^bip85kms: error: cannot write the audit line to ".*audit\\.log" \\(short write: 20 of ${quietAuditLine.length + 1} bytes\\); refusing to serve unaudited\\n$`),
+		);
 	});
 });
