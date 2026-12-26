@@ -42,7 +42,7 @@ import { deriveFleet } from "./fleet/derive";
 import { purposeDefinition } from "./fleet/purposes";
 import { isFleetId, isFleetPurpose } from "./fleet/scheme";
 import { MAX_SEED_FILE_BYTES, openSeedFileSource } from "./fleet/node/seed-file-source";
-import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, readAllInput, serve, type ServeOptions } from "./fleet/node/serve";
+import { DEFAULT_SEED_FILE, DEFAULT_STDIN_TIMEOUT_MS, isDevNull, readAllInput, serve, type ServeOptions } from "./fleet/node/serve";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILED = 1;
@@ -191,6 +191,7 @@ Usage:
 
   --seed-file PATH    default ${DEFAULT_SEED_FILE}
   --audit-file PATH   append the audit line to this file instead of stderr
+                       (opened before the request is read; /dev/null is refused)
   --expect-root 8HEX  the BIP-32 master fingerprint of the fleet seed, as
                         "bip85kms fleet root" prints it (public, not secret).
                         A seed with another fingerprint is refused (exit 1)
@@ -199,8 +200,10 @@ Usage:
 Reads exactly ONE request (at most ${FLEET_MAX_REQUEST_BYTES} bytes) from stdin,
 writes ONE audit line (UTC time, caller key fingerprint, client address,
 the seed's master fingerprint, id, purposes, public_only — never a value),
-writes the response JSON to stdout, exits non-zero with a one-line message
-on stderr otherwise.
+writes the response JSON to stdout — ONLY once that audit line is written.
+If it cannot be written (stderr failed, the audit file is full or read-only),
+there is NO response: exit 1, one line on the stream that still works. stderr
+on /dev/null is refused too: it would discard the line.
 No prompts, no network, no state.
 
 authorized_keys line (sshd is the authenticator and the revocation point):
@@ -262,6 +265,8 @@ export interface CliIo {
 	readonly stderr: { write(chunk: string): unknown };
 	readonly env: Readonly<Record<string, string | undefined>>;
 	readonly now?: () => Date;
+	/** True when the real stderr is /dev/null (serve.ts, isDevNull): `fleet serve` refuses without --audit-file then. */
+	readonly stderrIsDevNull?: boolean;
 }
 
 class UsageError extends Error {}
@@ -571,8 +576,9 @@ async function cmdFleetServe(args: readonly string[], io: CliIo): Promise<number
 		...(auditFile === undefined ? {} : { auditFile }),
 		...(expectRoot === undefined ? {} : { expectRoot }),
 	};
-	const warn = (message: string): void => void io.stderr.write(`${oneLine(message)}\n`);
-	return (await serve(() => openSeedFileSource(seedFile, { allowInsecure, warn }), { ...io, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS }, options)).exitCode;
+	// The seed's warnings go to stderr THROUGH serve(): it watches every line
+	// this run writes there, the audit line included.
+	return (await serve((warn) => openSeedFileSource(seedFile, { allowInsecure, warn }), { ...io, timeoutMs: DEFAULT_STDIN_TIMEOUT_MS }, options)).exitCode;
 }
 
 /** The CLI, with its I/O injected for tests. Returns the process exit code. */
@@ -630,9 +636,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	// A failed write to stdout OR stderr (EPIPE, ENOSPC) is an ASYNC `error`
 	// event on the stream — an uncaught exception, i.e. a stack trace and
 	// exit 1 by crash.
-	// `fleet serve` handles its own delivery (serve.ts, deliver()), and a
-	// failed write to ITS stderr — the audit line, unless --audit-file — must
-	// keep stopping it before anything is derived: it gets no handler here.
+	// `fleet serve` handles its own streams (serve.ts): it awaits the audit
+	// line and the response, a failed write is a refusal there, and its
+	// stdout must carry nothing but the response or that refusal.
 	// `fleet serve --help` never reaches serve(), so with --help/-h on the
 	// command line it is treated like every other command: ONE line, on the
 	// stream that still works, and exit 1.
@@ -658,6 +664,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		stdout: process.stdout,
 		stderr: process.stderr,
 		env: process.env,
+		stderrIsDevNull: isDevNull(process.stderr.fd),
 	};
 	main(argv, io).then(
 		(code) => {

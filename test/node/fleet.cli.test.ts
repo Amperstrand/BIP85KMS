@@ -18,7 +18,7 @@ import { main, readBoundedFile } from "../../src/cli";
 import { FLEET_MAX_REQUEST_BYTES, FleetError } from "../../src/fleet";
 import { fleetMasterFromSeedText } from "../../src/fleet/mnemonic";
 import { MAX_SEED_FILE_BYTES, openSeedFileSource, readSeedFile } from "../../src/fleet/node/seed-file-source";
-import { callerAddress, callerKeyFingerprint, serve } from "../../src/fleet/node/serve";
+import { callerAddress, callerKeyFingerprint, serve, type ServeIo } from "../../src/fleet/node/serve";
 import type { KeySource } from "../../src/fleet/source";
 import { TEST_MNEMONIC_12, TEST_MNEMONIC_24, TEST_ROOT_12, TEST_ROOT_24 } from "./helpers";
 
@@ -91,13 +91,11 @@ const errorOf = (fn: () => unknown): FleetError => {
 	throw new Error("expected a refusal");
 };
 
-type Io = ReturnType<typeof makeIo>["io"];
-
-/** Opens the seed file exactly as the CLI does: warnings go to that CLI's stderr. */
+/** Opens the seed file exactly as the CLI does: warnings go to that CLI's stderr — through serve(), which watches every line written there. */
 const openSeed =
-	(path: string, io: Io) =>
-	(): KeySource =>
-		openSeedFileSource(path, { warn: (message) => void io.stderr.write(`${message}\n`) });
+	(path: string, io: ServeIo) =>
+	(warn: (message: string) => void = (message) => void io.stderr.write(`${message}\n`)): KeySource =>
+		openSeedFileSource(path, { warn });
 
 // --- seed file rules ---------------------------------------------------------
 
@@ -458,7 +456,7 @@ describe("fleet serve (forced-command mode)", () => {
 		expect(err()).toMatch(/insecure .*mode 0644/);
 	});
 
-	it("every audit line carries root=<the seed's master fingerprint>; root=- means no key source was opened", async () => {
+	it("every audit line carries root=<the seed's master fingerprint>; root=- means nothing was derived", async () => {
 		const served = makeIo(REQUEST);
 		(await serve(openSeed(seed, served.io), served.io)).auditLine;
 		expect(served.err()).toContain(` key=- from=- root=${TEST_ROOT_12} event=derive result=ok source=seed-file `);
