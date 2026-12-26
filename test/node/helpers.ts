@@ -53,3 +53,29 @@ export const NIP06_TEST_VECTOR_12 = {
  */
 export const BIP86_PUBLISHED_ROOT_XPRV =
 	"xprv9s21ZrQH143K3GJpoapnV8SFfukcVBSfeCficPSGfubmSFDxo1kuHnLisriDvSnRRuL2Qrg5ggqHKNVpxR86QEC8w35uxmGoggxtQTPvfUu";
+
+/**
+ * BIP-32 test vector 1 (bitcoin/bips bip-0032.mediawiki): its seed and the
+ * extended key the spec publishes for m/0'. A serialized key records its
+ * PARENT's fingerprint in bytes 5..8, so that xprv states the MASTER's
+ * fingerprint in the spec's own text — the anchor for computing one.
+ */
+export const BIP32_TEST_VECTOR_1 = {
+	seed: "000102030405060708090a0b0c0d0e0f",
+	masterFingerprint: "3442193e",
+	m0HardenedXprv: "xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7",
+} as const;
+
+/**
+ * The BIP-32 master fingerprint of TEST_MNEMONIC_12: the first four bytes of
+ * HASH160 of its master public key. Computed independently of this code by
+ * the Python reference (python/test_reference.py, MasterFingerprint: the
+ * curve arithmetic and RIPEMD-160 are written out there and share nothing
+ * with @scure/@noble) and pinned on both sides, so agreement is
+ * cross-language evidence. Public information: it identifies a seed and
+ * derives nothing.
+ */
+export const TEST_ROOT_12 = "73c5da0a";
+
+/** The BIP-32 master fingerprint of TEST_MNEMONIC_24 (another seed, another root). */
+export const TEST_ROOT_24 = "5436d724";

@@ -42,6 +42,47 @@ RFC7748_ALICE = (
     "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
     "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
 )
+# ... and the RIPEMD-160 test strings (Dobbertin, Bosselaers and Preneel's
+# own set). The million-'a' vector is left out: 108 s in pure Python.
+RIPEMD160_VECTORS = (
+    (b"", "9c1185a5c5e9fc54612808977ee8f548b2258d31"),
+    (b"a", "0bdc9d2d256b3ee9daae347be6f4dc835a467ffe"),
+    (b"abc", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"),
+    (b"message digest", "5d0689ef49d2fae572b881b123a85ffa21595f36"),
+    (b"abcdefghijklmnopqrstuvwxyz", "f71c27109c692c1b56bbdceb5b9d2865b3708dbc"),
+    (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "12a053384a9c0c88e405a06c27dcf49ada62eb2b"),
+    (b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "b0e20b6e3116640286ed3a87a5713079b21f5189"),
+    (b"1234567890" * 8, "9b752e45573d4b39f4dbd3323cab82bf63326bfb"),
+)
+
+# BIP-32 test vector 1 (bitcoin/bips bip-0032.mediawiki): the seed and the
+# extended keys the spec publishes for m, m/0' and m/0'/1. A serialized key
+# records its PARENT's fingerprint in bytes 5..8, so these pin the fingerprint
+# of the master (in m/0') and of m/0' (in m/0'/1) to the spec's own text.
+BIP32_V1 = {
+    "seed": "000102030405060708090a0b0c0d0e0f",
+    "m": "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi",
+    "m/0h": "xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7",
+    "m/0h/1": "xprv9wTYmMFdV23N2TdNG573QoEsfRrWKQgWeibmLntzniatZvR9BmLnvSxqu53Kw1UmYPxLgboyZQaXwTCg8MSY3H2EU4pWcQDnRnrVA1xe8fs",
+}
+
+# The BIP-32 master fingerprints of the two published zero-entropy test
+# mnemonics, computed here INDEPENDENTLY of the TypeScript implementation
+# (curve arithmetic written out in the reference, RIPEMD-160 written out
+# above). test/node/fleet.root.test.ts asserts the same two literals through
+# @scure/bip32 + @noble/hashes: agreement is cross-language evidence.
+TEST_ROOT_12 = "73c5da0a"
+TEST_ROOT_24 = "5436d724"
+
+
+def openssl_ripemd160(data):
+    """OpenSSL's own digest, or None where the build lacks it (OpenSSL 3 without the legacy provider)."""
+    try:
+        return hashlib.new("ripemd160", data).digest()
+    except (ValueError, TypeError):
+        return None
+
+
 # ... and the two NIP-06 test vectors (12 and 24 words): mnemonic, secret key, nsec, npub.
 NIP06_VECTORS = (
     (
@@ -245,6 +286,64 @@ class FleetGoldens(unittest.TestCase):
                 digest = hashlib.sha256(b"conwrt-bip85/index/v1" + purpose.encode() + b"\x00" + identifier.encode()).digest()
                 self.assertEqual(struct.unpack(">I", digest[:4])[0] & 0x7FFFFFFF, expected)
                 self.assertEqual(ref.fleet_index(purpose, identifier), expected)
+
+
+class MasterFingerprint(unittest.TestCase):
+    """The BIP-32 master fingerprint, and the pin a deployment puts on it."""
+
+    def test_ripemd160_reproduces_the_published_test_strings(self):
+        for message, digest in RIPEMD160_VECTORS:
+            with self.subTest(length=len(message)):
+                self.assertEqual(ref.ripemd160(message).hex(), digest)
+
+    def test_ripemd160_is_openssl_s_own_where_openssl_has_the_digest(self):
+        # Every padding boundary (the length mod 64 runs through 0..63 twice).
+        for length in list(range(0, 130)) + [511, 512, 513, 4096]:
+            message = bytes((7 * i + 3 * length) % 256 for i in range(length))
+            expected = openssl_ripemd160(message)
+            if expected is not None:
+                with self.subTest(length=length):
+                    self.assertEqual(ref.ripemd160(message), expected)
+        if openssl_ripemd160(b"") is None:
+            self.skipTest("this OpenSSL build has no ripemd160 (no legacy provider): published vectors only")
+
+    def test_hash160_is_ripemd160_of_sha256(self):
+        for message in (b"", b"abc", bytes(range(50))):
+            self.assertEqual(ref.hash160(message), ref.ripemd160(hashlib.sha256(message).digest()))
+
+    def test_is_what_a_serialized_child_records_of_its_parent__bip32_test_vector_1(self):
+        # BIP-32 serialization: version(4) depth(1) parent fingerprint(4) ...
+        master = ref.master_key(bytes.fromhex(BIP32_V1["seed"]))
+        self.assertEqual(ref.xprv_encode(0x0488ADE4, 0, 0, 0, master[1], master[0]), BIP32_V1["m"], "the master key of the vector")
+        m_0h = ref.derive_path(master, "m/0h")
+        self.assertEqual(ref.xprv_encode(0x0488ADE4, 1, int.from_bytes(ref.base58check_decode(BIP32_V1["m/0h"])[5:9], "big"), 1 << 31, m_0h[1], m_0h[0]), BIP32_V1["m/0h"], "m/0'")
+        # ... so the parent-fingerprint bytes of each published child ARE the spec's own statement of its parent's fingerprint.
+        self.assertEqual(ref.base58check_decode(BIP32_V1["m"])[5:9], b"\x00\x00\x00\x00", "a master key has no parent")
+        self.assertEqual(ref.base58check_decode(BIP32_V1["m/0h"])[5:9].hex(), ref.master_fingerprint(master))
+        self.assertEqual(ref.base58check_decode(BIP32_V1["m/0h/1"])[5:9].hex(), ref.master_fingerprint(m_0h))
+        self.assertEqual(ref.master_fingerprint(master), "3442193e")
+
+    def test_the_published_test_mnemonics(self):
+        twelve = " ".join(["abandon"] * 11 + ["about"])
+        twentyfour = " ".join(["abandon"] * 23 + ["art"])
+        self.assertEqual(ref.master_fingerprint(ref.master_key(ref.mnemonic_to_seed(twelve))), TEST_ROOT_12)
+        self.assertEqual(ref.master_fingerprint(ref.master_key(ref.mnemonic_to_seed(twentyfour))), TEST_ROOT_24)
+        self.assertNotEqual(TEST_ROOT_12, TEST_ROOT_24, "another seed is another root — that is the whole point of the pin")
+
+    def test_shape__8_lower_case_hex_and_nothing_else(self):
+        for mnemonic, _, _, _ in NIP06_VECTORS:
+            root = ref.master_fingerprint(ref.master_key(ref.mnemonic_to_seed(mnemonic)))
+            self.assertRegex(root, r"^[0-9a-f]{8}$")
+            self.assertNotIn(root, (TEST_ROOT_12, TEST_ROOT_24), "another seed is another root")
+        # The fingerprint names one KEY: an account of the same seed has its own.
+        master = ref.master_key(ref.mnemonic_to_seed(TEST_MNEMONIC_12))
+        self.assertNotEqual(ref.master_fingerprint(ref.derive_path(master, "m/44h/1237h/7h/0/0")), TEST_ROOT_12)
+
+    def test_every_fleet_golden_comes_from_the_root_the_tests_pin(self):
+        with open(ref.GOLDEN_FILE, encoding="utf-8") as handle:
+            mnemonic = json.load(handle)["seed"]["mnemonic"]
+        self.assertEqual(mnemonic, TEST_MNEMONIC_12)
+        self.assertEqual(ref.master_fingerprint(ref.master_key(ref.mnemonic_to_seed(mnemonic))), TEST_ROOT_12)
 
 
 class KeyAdapters(unittest.TestCase):

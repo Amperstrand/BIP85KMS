@@ -12,6 +12,8 @@ import {
 	defaultCheckPurposes,
 	FleetError,
 	fleetIndex,
+	purposeFamilyLabel,
+	uncheckedFamilies,
 	validateCheckPurposes,
 	validateFleetIdRecord,
 } from "../../src/fleet";
@@ -19,7 +21,10 @@ import {
 const A = "mac:020000000001";
 const B = "mac:020000000002";
 const C = "mac:020000000003";
+/** Every purpose family covered: the fixed purposes plus one Wi-Fi network. */
 const ALL = defaultCheckPurposes(["fleet"]);
+/** The fixed purposes only — the wifi family is NOT covered. */
+const FIXED = defaultCheckPurposes();
 
 const records = (...list: unknown[]) => list.map((record, i) => validateFleetIdRecord(record, i + 1));
 
@@ -57,9 +62,10 @@ describe("registry records", () => {
 });
 
 describe("fleet check — a clean registry passes", () => {
-	it("two identifiers, no collisions; wifi purposes are only checked when named", () => {
+	it("two identifiers, every purpose family covered; no collisions, nothing unchecked", () => {
 		const result = checkFleetIds(records({ id: A }, { id: B }), ALL);
 		expect(result.ok).toBe(true);
+		expect(result.unchecked).toEqual([]);
 		expect(result.identifiers).toBe(2);
 		expect(result.entries).toBe(2 * ALL.length);
 		expect(result.collisions).toEqual([]);
@@ -73,12 +79,64 @@ describe("fleet check — a clean registry passes", () => {
 		const X = "mac:00000001105e";
 		const Y = "mac:00000001c2b0";
 		expect(fleetIndex("root_pw", X)).toBe(fleetIndex("root_pw", Y)); // the planted collision is real
-		const dirty = checkFleetIds(records({ id: X }, { id: Y }), defaultCheckPurposes());
+		const dirty = checkFleetIds(records({ id: X }, { id: Y }), FIXED);
 		expect(dirty.ok).toBe(false);
-		const fixed = checkFleetIds(records({ id: X }, { id: Y, idx_bump: 1 }), defaultCheckPurposes());
+		expect(dirty.unchecked).toEqual(["wifi"]);
+		const fixed = checkFleetIds(records({ id: X }, { id: Y, idx_bump: 1 }), ALL);
 		expect(fixed.ok).toBe(true);
-		const fixedSuffixForm = checkFleetIds(records({ id: X }, { id: `${Y}#1` }), defaultCheckPurposes());
+		const fixedSuffixForm = checkFleetIds(records({ id: X }, { id: `${Y}#1` }), ALL);
 		expect(fixedSuffixForm.ok).toBe(true);
+	});
+});
+
+describe("fleet check — fails closed on a check it could not perform", () => {
+	it("an empty registry is refused: nothing was checked, so nothing passes", () => {
+		expect(() => checkFleetIds([], ALL)).toThrow(FleetError);
+		try {
+			checkFleetIds([], ALL);
+		} catch (error) {
+			expect((error as FleetError).code).toBe("EMPTY_REGISTRY");
+			expect((error as FleetError).message).toMatch(/no identifiers: nothing was checked/);
+		}
+	});
+
+	it("no Wi-Fi network named: every wifi:<net> purpose went unchecked — reported, and ok is false", () => {
+		const result = checkFleetIds(records({ id: A }, { id: B }), FIXED);
+		expect(result.ok).toBe(false);
+		expect(result.unchecked).toEqual(["wifi"]);
+		// what WAS checked is still reported honestly
+		expect(result.identifiers).toBe(2);
+		expect(result.purposes).toEqual(FIXED);
+		expect(result.entries).toBe(2 * FIXED.length);
+		expect(result.collisions).toEqual([]);
+	});
+
+	it("a fixed purpose left out is unchecked too, in scheme order", () => {
+		const noNostr = ALL.filter((purpose) => purpose !== "nostr");
+		expect(checkFleetIds(records({ id: A }), noNostr)).toMatchObject({ ok: false, unchecked: ["nostr"] });
+		const two = FIXED.filter((purpose) => purpose !== "root_pw");
+		expect(checkFleetIds(records({ id: A }), two)).toMatchObject({ ok: false, unchecked: ["root_pw", "wifi"] });
+	});
+
+	it("unchecked families and a collision are both reported; either alone fails the check", () => {
+		const X = "mac:00000001105e";
+		const Y = "mac:00000001c2b0";
+		const both = checkFleetIds(records({ id: X }, { id: Y }), FIXED);
+		expect(both.ok).toBe(false);
+		expect(both.unchecked).toEqual(["wifi"]);
+		expect(both.collisions).toHaveLength(1);
+		expect(checkFleetIds(records({ id: X }, { id: `${Y}#1` }), ALL).ok).toBe(true);
+	});
+
+	it("the forced case: an identifier CHOSEN to land on a device's index is caught, and named", () => {
+		// The index rule is unkeyed, so this pair was found by searching for an
+		// identifier with the root_pw index of the example device A — not by luck.
+		const TARGET = "mac:020000000001";
+		const CHOSEN = "mac:0200002ae9a1";
+		expect(fleetIndex("root_pw", CHOSEN)).toBe(fleetIndex("root_pw", TARGET));
+		const result = checkFleetIds(records({ id: TARGET }, { id: CHOSEN }), ALL);
+		expect(result.ok).toBe(false);
+		expect(result.collisions.map((c) => [c.older.id, c.newer.id, c.older.purpose, c.samePurpose])).toEqual([[TARGET, CHOSEN, "root_pw", true]]);
 	});
 });
 
@@ -107,7 +165,7 @@ describe("fleet check — fails closed on a planted duplicate", () => {
 		const result = checkFleetIds(records({ id: X }, { id: Y }), defaultCheckPurposes());
 		const { suggestion } = result.collisions[0];
 		expect(suggestion).not.toBeNull();
-		const resolved = checkFleetIds(records({ id: X }, { id: Y, idx_bump: suggestion!.idxBump }), defaultCheckPurposes());
+		const resolved = checkFleetIds(records({ id: X }, { id: Y, idx_bump: suggestion!.idxBump }), ALL);
 		expect(resolved.ok).toBe(true);
 		// a smaller suffix (none) is not free: that is the collision itself
 		expect(suggestion!.idxBump).toBe(1);
@@ -122,7 +180,7 @@ describe("fleet check — fails closed on a planted duplicate", () => {
 		const result = checkFleetIds(entries, defaultCheckPurposes());
 		expect(result.collisions).toHaveLength(1);
 		expect(result.collisions[0]).toMatchObject({ newer: { line: 2, id: Y }, suggestion: { id: Y, idxBump: 2 } });
-		expect(checkFleetIds(records({ id: X }, { id: Y, idx_bump: 2 }, { id: Y, idx_bump: 1 }), defaultCheckPurposes()).ok).toBe(true);
+		expect(checkFleetIds(records({ id: X }, { id: Y, idx_bump: 2 }, { id: Y, idx_bump: 1 }), ALL).ok).toBe(true);
 	});
 
 	it("cross-purpose inside the shared HEX space: wifi:fleet of one identifier equals wg of another", () => {
@@ -143,8 +201,11 @@ describe("fleet check — fails closed on a planted duplicate", () => {
 			newer: { line: 2, id: G, purpose: "wg" },
 			suggestion: { id: G, idxBump: 1 },
 		});
-		// without the wifi purpose named, that pair is not in scope
-		expect(checkFleetIds(records({ id: W }, { id: G }), defaultCheckPurposes()).ok).toBe(true);
+		// without the wifi purpose named, that pair is not in scope: no collision
+		// is reported — and the run still cannot pass, because wifi went unchecked.
+		const withoutWifi = checkFleetIds(records({ id: W }, { id: G }), FIXED);
+		expect(withoutWifi.collisions).toEqual([]);
+		expect(withoutWifi).toMatchObject({ ok: false, unchecked: ["wifi"] });
 	});
 
 	it("registry order decides which entry is the newer one to move", () => {
@@ -178,5 +239,16 @@ describe("purpose scope", () => {
 		expect(() => validateCheckPurposes([])).toThrow(/no purposes/);
 		expect(() => validateCheckPurposes(["wifi:Fleet"])).toThrow(/recognised purpose/);
 		expect(() => checkFleetIds(records({ id: C }), [])).toThrow(FleetError);
+	});
+
+	it("which families a purpose set leaves unchecked, and how a family is written as a purpose", () => {
+		expect(uncheckedFamilies(ALL)).toEqual([]);
+		expect(uncheckedFamilies(FIXED)).toEqual(["wifi"]);
+		// one named network covers the whole wifi family
+		expect(uncheckedFamilies([...FIXED, "wifi:guest"])).toEqual([]);
+		// every family missing: scheme order
+		expect(uncheckedFamilies(["wg"])).toEqual(["root_pw", "wifi", "provision_key", "wg_psk", "ssh_hostkey", "age", "nostr"]);
+		expect(purposeFamilyLabel("wifi")).toBe("wifi:<net>");
+		expect(purposeFamilyLabel("root_pw")).toBe("root_pw");
 	});
 });

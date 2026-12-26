@@ -6,8 +6,9 @@
  *   {"scheme":"conwrt-bip85-v1","id":"mac:001122334455",
  *    "purposes":["root_pw","wifi:fleet","ssh_hostkey"],"public_only":false}
  *
- * Refused: unknown keys, missing keys, duplicate keys, anything over the size
- * limit, a foreign scheme, a bad identifier or purpose, a non-boolean
+ * Refused: unknown keys, missing keys, duplicate keys, a key written with a
+ * JSON escape (it could hide a duplicate from the count), anything over the
+ * size limit, a foreign scheme, a bad identifier or purpose, a non-boolean
  * public_only. Every refusal is fail-closed and carries a stable `code`.
  *
  * Error messages NEVER echo a value from the request. They name the field and
@@ -34,7 +35,14 @@ export interface FleetRequest {
 }
 
 const REQUIRED_KEYS = ["scheme", "id", "purposes", "public_only"] as const;
-const KEY_PATTERN = /"(scheme|id|purposes|public_only)"\s*:/g;
+/**
+ * A KEY token of the raw text: a JSON string followed by a colon. The body
+ * is the JSON grammar of a string — one plain character, or one backslash
+ * PAIR — so an escaped quote inside a key cannot end the token early, and a
+ * string in value position (never followed by a colon in valid JSON) is not
+ * taken for a key.
+ */
+const KEY_TOKEN_PATTERN = /"((?:[^"\\]|\\.)*)"\s*:/g;
 
 function bad(code: FleetError["code"], message: string): never {
 	throw new FleetError(code, message);
@@ -83,13 +91,23 @@ export function parseFleetRequest(raw: Uint8Array | string): FleetRequest {
 		bad("NOT_UTF8", "request is not valid UTF-8");
 	}
 
-	// Conservative duplicate-key guard: in a VALID request each of the four
-	// key tokens occurs exactly once, and none can occur inside a value (the
-	// values' grammars contain no quotes or colons). So any repeat means a
-	// duplicate key, which JSON.parse would silently resolve to the last one.
+	// Duplicate-key guard, on the RAW text — JSON.parse keeps only the last
+	// value of a duplicated key, silently. Two rules:
+	//   1. a key written with a JSON escape is refused outright. "\u0069d" IS
+	//      "id" to JSON.parse, so with escapes allowed one key could occur
+	//      twice while each spelling occurs once;
+	//   2. a key that occurs more than once is a duplicate.
+	// In a VALID request each of the four keys occurs exactly once.
 	const seen = new Map<string, number>();
-	for (const match of text.matchAll(KEY_PATTERN)) {
-		seen.set(match[1], (seen.get(match[1]) ?? 0) + 1);
+	for (const match of text.matchAll(KEY_TOKEN_PATTERN)) {
+		const token = match[1];
+		if (token.includes("\\")) {
+			bad(
+				"ESCAPED_KEY",
+				'keys must be written plainly: a key contains a JSON escape, which could hide a second "scheme", "id", "purposes" or "public_only"',
+			);
+		}
+		seen.set(token, (seen.get(token) ?? 0) + 1);
 	}
 	for (const key of REQUIRED_KEYS) {
 		if ((seen.get(key) ?? 0) > 1) bad("DUPLICATE_KEY", `key "${key}" appears more than once`);

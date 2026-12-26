@@ -63,7 +63,9 @@ export async function buildFleetGoldens(): Promise<{ json: string; count: number
 	try {
 		for (const { name, request } of REQUESTS) {
 			const requestJson = JSON.stringify(request);
-			const { response, trace } = await deriveFleet(source, parseFleetRequest(requestJson));
+			// The trace is asked for explicitly: it is raw key material in hex,
+			// and this generator runs only on the PUBLISHED test mnemonic.
+			const { response, trace } = await deriveFleet(source, parseFleetRequest(requestJson), { trace: true });
 			vectors.push({ name, request: JSON.parse(requestJson), trace, response });
 		}
 	} finally {

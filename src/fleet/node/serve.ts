@@ -6,15 +6,27 @@
  *   stdin  ── exactly one request, at most 4 KiB, then EOF
  *   audit  ── exactly ONE audit line: to stderr by default, or appended to
  *             the file given with --audit-file (UTC time, caller key
- *             fingerprint, client address, id, purposes, public_only —
- *             NEVER a derived value)
+ *             fingerprint, client address, the SEED's master fingerprint,
+ *             id, purposes, public_only — NEVER a derived value)
  *   stdout ── the response JSON, one line
  *   exit   ── 0 on success; 1 with a one-line message on stderr otherwise
  *
  * No prompts, no network, no state. It sits behind SSH's forced command
  * mechanism, where sshd is the network-facing authenticator:
  *
- *   restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+ *   restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>
+ *
+ * (sshd runs the command with ITS OWN PATH, which need not hold
+ * /usr/local/bin — hence the absolute path. A wrong path fails closed:
+ * "command not found", exit 127.)
+ *
+ * The seed is pinned. `--expect-root <8 hex>` is the BIP-32 master
+ * fingerprint of the fleet seed (public information; `fleet root` prints
+ * it). A seed file with another fingerprint — another file, a mistyped
+ * word that still passes its checksum — is refused before stdin is read
+ * and before anything is derived. Without the flag the seed is still
+ * identified in the audit line by `root=<fingerprint>`, which is `-`
+ * exactly when no key source could be opened (so nothing was derived).
  *
  * What sshd tells the command about the caller (both optional):
  *   SSH_CONNECTION   "clientaddr clientport serveraddr serverport" — set by
@@ -38,6 +50,12 @@
  * The index and the path are public information (unkeyed), so they may appear
  * in the response; a `value` is written to stdout only, never to the audit
  * line or stderr.
+ *
+ * The response is written AFTER its audit line, and a release is thereby
+ * recorded before it is attempted — a crash can never leave a release
+ * unrecorded. If stdout then refuses it (EPIPE, ENOSPC — an asynchronous
+ * stream error), that is ONE line on stderr and exit 1: never a stack trace,
+ * never a second audit line (see deliver()).
  */
 
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, writeSync } from "node:fs";
@@ -46,6 +64,7 @@ import type { Readable } from "node:stream";
 import { concatBytes } from "@noble/hashes/utils";
 import { deriveFleet, serializeFleetResponse } from "../derive";
 import { parseFleetRequest } from "../request";
+import { checkedRoot, ROOT_PATTERN } from "../root";
 import { FLEET_MAX_REQUEST_BYTES, FLEET_MAX_PURPOSES, FleetError, isFleetId, isFleetPurpose } from "../scheme";
 import type { KeySource } from "../source";
 
@@ -89,7 +108,7 @@ export interface ServeIo {
 	readonly stdin: Readable | null;
 	/** True when stdin is a terminal: refused, there are no interactive prompts. */
 	readonly stdinIsTTY: boolean;
-	readonly stdout: { write(chunk: string): unknown };
+	readonly stdout: ServeStdout;
 	readonly stderr: { write(chunk: string): unknown };
 	readonly env: Readonly<Record<string, string | undefined>>;
 	readonly now?: () => Date;
@@ -97,10 +116,28 @@ export interface ServeIo {
 	readonly timeoutMs?: number;
 }
 
+/**
+ * stdout as `serve` needs it. A plain `write(chunk)` sink fails by THROWING.
+ * A real stream — a pipe to sshd, a file on a full disk — does not: the
+ * failure (EPIPE, ENOSPC) arrives later, through the write callback AND as
+ * an `error` event on the stream. See deliver().
+ */
+export interface ServeStdout {
+	write(chunk: string, callback?: (error?: Error | null) => void): unknown;
+	once?(event: "error", listener: (error: Error) => void): unknown;
+	off?(event: "error", listener: (error: Error) => void): unknown;
+}
+
 export interface ServeOptions {
 	/** Append the audit line to this file (one write, O_APPEND) instead of stderr. */
 	readonly auditFile?: string;
 	readonly timeoutMs?: number;
+	/**
+	 * The pinned fleet seed: its BIP-32 master fingerprint, 8 lower-case hex
+	 * (see src/fleet/root.ts). A seed with another fingerprint is refused
+	 * before stdin is read and before anything is derived.
+	 */
+	readonly expectRoot?: string;
 }
 
 export interface ServeResult {
@@ -265,6 +302,12 @@ function safeRequestFields(raw: Uint8Array): { id: string; purposes: string; pub
  * atomic on a regular file, so concurrent sessions interleave whole lines.
  * Anything that is not a regular file is refused (a FIFO with no reader would
  * lose lines or block).
+ *
+ * So is a file that group or other can read. A missing file is created
+ * 0600, but a PRE-EXISTING one keeps whatever mode it has — and the trail
+ * lists every identifier and purpose requested, by key and address. It is
+ * not tightened behind the operator's back: that could break whatever else
+ * reads it. Fix it with `chmod 0600` and serve again.
  */
 function openAuditFile(path: string): number {
 	const fd = openSync(
@@ -273,7 +316,14 @@ function openAuditFile(path: string): number {
 		0o600,
 	);
 	try {
-		if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) throw new Error("not a regular file");
+		const mode = stat.mode & 0o777;
+		if ((mode & 0o077) !== 0) {
+			throw new Error(
+				`it is mode 0${mode.toString(8)}: group or other can read an inventory of what was requested — chmod 0600 it`,
+			);
+		}
 	} catch (error) {
 		closeSync(fd);
 		throw error;
@@ -283,12 +333,69 @@ function openAuditFile(path: string): number {
 }
 
 /**
+ * Writes the response to stdout and reports how the delivery ended: null
+ * once stdout took it, else the error. Never throws.
+ *
+ * The order is deliberate: the audit line is already written (the secret has
+ * been released as far as the KMS is concerned, and that is recorded BEFORE
+ * the release, so a crash can never leave a release unrecorded). A failed
+ * delivery therefore adds no second line; it is reported on stderr and by
+ * the exit code.
+ *
+ * A real stream reports a failed write (EPIPE, ENOSPC) asynchronously —
+ * through the write callback AND as an `error` event on the stream. Without
+ * a listener that event is an uncaught exception: a stack trace, by crash.
+ * So a listener is attached BEFORE the write. It is `once`, and on failure
+ * it stays until the event has been emitted — the callback runs first and
+ * the event on a later tick — because removing it in the callback would let
+ * the event escape.
+ */
+function deliver(stdout: ServeStdout, chunk: string): Promise<Error | null> {
+	return new Promise((resolve) => {
+		if (typeof stdout.once !== "function") {
+			// A plain sink: it fails synchronously, or not at all.
+			try {
+				stdout.write(chunk);
+				resolve(null);
+			} catch (error) {
+				resolve(error as Error);
+			}
+			return;
+		}
+		let settled = false;
+		const finish = (error: Error | null): void => {
+			if (settled) return;
+			settled = true;
+			resolve(error);
+		};
+		const onError = (error: Error): void => finish(error);
+		stdout.once("error", onError);
+		try {
+			stdout.write(chunk, (error?: Error | null) => {
+				if (error) {
+					finish(error); // the `error` event is still coming: the listener stays
+					return;
+				}
+				stdout.off?.("error", onError);
+				finish(null);
+			});
+		} catch (error) {
+			// Thrown synchronously: no callback and no event will follow.
+			stdout.off?.("error", onError);
+			finish(error as Error);
+		}
+	});
+}
+
+/**
  * Everything `fleet serve` does, with its I/O injected so it can be tested
  * in-process. Returns the exit code; the caller owns process.exit.
  *
  * `openSource` is called once, BEFORE stdin is touched, so a misconfigured
  * KMS refuses without waiting on a client; the source it returns is closed
- * here, whatever happens.
+ * here, whatever happens. The source's root fingerprint is checked against
+ * `options.expectRoot` right after it is opened — still before stdin — and
+ * goes into every audit line as `root=`.
  */
 export async function serve(
 	openSource: () => KeySource,
@@ -312,9 +419,17 @@ export async function serve(
 		}
 	}
 
+	let source: KeySource | null = null;
+	let sourceKind = "-";
+	/**
+	 * The seed's BIP-32 master fingerprint (public), or `-` exactly when no
+	 * key source was opened — which is to say: nothing could have been derived.
+	 */
+	let root = "-";
+
 	/** Writes exactly one audit line; every value comes from a closed grammar. */
 	const audit = (fields: readonly (readonly [string, string])[]): string => {
-		const line = `${AUDIT_PREFIX} v=1 ts=${ts} key=${key} from=${from} ${fields.map(([n, v]) => `${n}=${v}`).join(" ")}`;
+		const line = `${AUDIT_PREFIX} v=1 ts=${ts} key=${key} from=${from} root=${root} ${fields.map(([n, v]) => `${n}=${v}`).join(" ")}`;
 		if (auditFd !== null) writeSync(auditFd, `${line}\n`);
 		else io.stderr.write(`${line}\n`);
 		return line;
@@ -328,14 +443,24 @@ export async function serve(
 		io.stderr.write(`bip85kms: error: ${oneLine(message)}\n`);
 		return { exitCode: 1, auditLine: "" };
 	};
+	/**
+	 * The request was served and audited; only the DELIVERY failed (a closed
+	 * pipe, a full disk). One audit line — never a contradicting second one —
+	 * a one-line message, exit 1, and never a stack trace: the error's code
+	 * is all that is printed.
+	 */
+	const undelivered = (error: unknown): ServeResult => {
+		const what = (error as NodeJS.ErrnoException | null)?.code ?? (error instanceof Error ? error.name : "error");
+		io.stderr.write(`bip85kms: error: cannot write the response (${oneLine(String(what))})\n`);
+		return { exitCode: 1, auditLine: "" };
+	};
 
-	let source: KeySource | null = null;
-	let sourceKind = "-";
 	/** True once the "ok" audit line is written: nothing may add a second one. */
 	let audited = false;
 	try {
-		if (!io.stdin || io.stdinIsTTY) {
-			return refused("stdin-unavailable", "stdin is a terminal or closed; pipe exactly one JSON request");
+		// A malformed pin is a misconfiguration: refuse before the seed is read.
+		if (options.expectRoot !== undefined && !ROOT_PATTERN.test(options.expectRoot)) {
+			return refused("bad-root", "--expect-root must be exactly 8 hex digits (the BIP-32 master fingerprint; fleet root prints it)");
 		}
 
 		// The seed first: a misconfigured KMS refuses before waiting on a client.
@@ -348,6 +473,22 @@ export async function serve(
 			throw error;
 		}
 		sourceKind = SOURCE_KIND_PATTERN.test(source.kind) ? source.kind : "-";
+
+		// Then its identity — the pinned fleet seed or nothing: before stdin is
+		// touched, and before a single byte is derived.
+		try {
+			root = checkedRoot(source, options.expectRoot);
+		} catch (error) {
+			if (!(error instanceof FleetError)) throw error;
+			// The seed's own fingerprint (when it is well-formed) belongs in the
+			// line: it shows WHICH seed was found instead of the pinned one.
+			if (ROOT_PATTERN.test(source.rootFingerprint)) root = source.rootFingerprint;
+			return refused(reasonOf(error.code), error.message, [["source", sourceKind]]);
+		}
+
+		if (!io.stdin || io.stdinIsTTY) {
+			return refused("stdin-unavailable", "stdin is a terminal or closed; pipe exactly one JSON request", [["source", sourceKind]]);
+		}
 
 		let bytes: Uint8Array;
 		try {
@@ -398,18 +539,15 @@ export async function serve(
 			["public_only", String(request.publicOnly)],
 		]);
 		audited = true;
-		io.stdout.write(`${serializeFleetResponse(derivation.response)}\n`);
-		return { exitCode: 0, auditLine };
+		// The audit line is written; the response goes out last, and its
+		// delivery is awaited: a real stdout fails asynchronously.
+		const delivery = await deliver(io.stdout, `${serializeFleetResponse(derivation.response)}\n`);
+		return delivery === null ? { exitCode: 0, auditLine } : undelivered(delivery);
 	} catch (error) {
-		const what = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "error");
-		if (audited) {
-			// The request was served and audited; only the delivery failed
-			// (a closed pipe). One audit line, never a contradicting second one.
-			io.stderr.write(`bip85kms: error: cannot write the response (${oneLine(String(what))})\n`);
-			return { exitCode: 1, auditLine: "" };
-		}
+		if (audited) return undelivered(error);
 		// Anything unexpected: a generic line only (an exception message could
 		// carry anything), and still exactly one audit line.
+		const what = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "error");
 		return refused("internal", `unexpected ${oneLine(String(what))}`, [["source", sourceKind]]);
 	} finally {
 		try {

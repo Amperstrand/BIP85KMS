@@ -35,6 +35,9 @@ two operations, both asynchronous because a hardware or network signer is:
 | `bip85Entropy(app, params)`          | the 64 bytes of BIP-85 entropy at `m/83696968'/{app}'/…`           |
 | `nip06SecretKey(account)`            | the 32-byte secp256k1 private key at `m/44'/1237'/{account}'/0/0`   |
 
+and one public attribute, `rootFingerprint`: the BIP-32 master fingerprint
+of the key the source holds (below).
+
 `app` must be an application number registered in the BIP-85 spec; every path
 segment is hardened. The only source implemented is the **seed file**
 (`src/fleet/node/seed-file-source.ts`); one backed by the Amperstrand signer
@@ -44,8 +47,35 @@ change.
 A seed file is a regular file (no symlink), owned by the running uid, mode
 `0400`, at most 4096 bytes of UTF-8 text holding the mnemonic (whitespace
 between words is free). `--allow-insecure-seed-file` relaxes the checks for
-tests and always prints a warning. The seed is never read from an environment
+tests and always prints a warning; what it lets through can still be
+unreadable, and every way of failing to open the file is the same
+`SEED_FILE_UNREADABLE` refusal. The seed is never read from an environment
 variable and there is no mnemonic argument.
+
+### The seed is pinned by its master fingerprint
+
+A BIP-39 checksum proves a mnemonic is well-formed, not that it is the right
+one. A wrong-but-valid seed file derives a different key for every purpose of
+every identifier, silently. A deployment therefore names its fleet seed by
+the **BIP-32 master fingerprint**:
+
+    root = HASH160( compressed master public key )[0..4]        8 lower-case hex
+
+HASH160 is RIPEMD-160 over SHA-256. The fingerprint is public information:
+it identifies a seed and derives nothing from it, so it is printed, recorded
+and logged. `fleet root` prints it; record it with the paper backup when the
+fleet seed is created.
+
+`--expect-root <8 hex>` (on `fleet root`, `fleet derive` and `fleet serve`)
+pins it. A source whose fingerprint differs is refused with `ROOT_MISMATCH`
+— on `fleet serve` before stdin is read — and nothing is derived. A source
+that does not report a well-formed fingerprint is refused with `BAD_ROOT`,
+pinned or not. The refusal names both fingerprints and never a secret.
+
+The fingerprint is computed independently of this implementation by the
+Python reference, and anchored to the BIP-32 text itself: a serialized
+extended key records its *parent's* fingerprint, so the `m/0'` xprv of the
+spec's test vector 1 states that vector's master fingerprint.
 
 ## 2. Identifiers  (CONVENTION)
 
@@ -126,14 +156,38 @@ The HEX purposes share one path shape, hence one index space: count
 `n × (HEX purposes in use)`. A collision means two entries derive the same
 bytes — the same secret serving two roles.
 
-`fleet check --ids FILE` reads a registry export (JSON Lines, one
-`{"id": "mac:…", "idx_bump": 1}` per line, in registry order; `idx_bump`
-optional, other keys ignored) and **identifiers only** — no seed, no secrets.
-It fails closed (exit 1) naming both identifiers, the purpose and the path
-when any two entries would derive the same path, and prints the first free
-suffix for the newer identifier: record it as `idx_bump`. The derivation
-itself never consults a registry; a bumped identifier is simply a different
-`id` string and therefore a different index.
+**Accidental and forced collisions.** The table is the *accidental* case. The
+index rule is unkeyed, so it says nothing about an adversary: anyone can
+compute the index of any (purpose, identifier) pair, so someone who can get
+an identifier of their choosing into the registry — a device they control, a
+forged entry — can search for an identifier that lands on a target device's
+index under a chosen purpose (seconds on one core) and would then be handed
+that device's secret. `fleet check` is the **only** defence against that.
+That is why it has to cover the whole registry, and why it never passes on a
+check it could not perform.
+
+`fleet check --ids FILE [--wifi-net NAME]...` reads a registry export (JSON
+Lines, one `{"id": "mac:…", "idx_bump": 1}` per line, in registry order;
+`idx_bump` optional, other keys ignored) and **identifiers only** — no seed,
+no secrets. It **fails closed (exit 1)** when:
+
+1. **A collision.** Any two entries would derive the same path. It names both
+   identifiers, the purpose and the path, and prints the first free suffix
+   for the newer identifier: record it as `idx_bump`.
+2. **An empty registry.** The export holds no identifier. An empty or failed
+   export checks nothing, so it passes nothing.
+3. **An unchecked purpose family.** Without `--wifi-net`, *every* `wifi:<net>`
+   purpose of every identifier is unchecked. The summary then carries
+   `"unchecked": ["wifi"]` and `"ok": false`.
+
+**The gate.** Registering an identity — adding an identifier to the
+registry, and provisioning a device from it — must be gated on a `fleet
+check` that **exits `0`** over the complete registry with every Wi-Fi
+network named. A check that was not run, that exited `1`, or that ran
+without the Wi-Fi networks is not a pass.
+
+The derivation itself never consults a registry; a bumped identifier is
+simply a different `id` string and therefore a different index.
 
 ## 5. Request  (CONVENTION)
 
@@ -171,6 +225,7 @@ when `public_only` is true) and `public` (`null` when the purpose has none).
 |----------------|----------------|-----------------------------------------------------------------|
 | `fleet index`  | no             | prints the index of a purpose and an identifier                |
 | `fleet check`  | no             | the collision test of §4                                        |
+| `fleet root`   | yes            | prints the seed's master fingerprint; derives nothing; honours `--expect-root` |
 | `fleet derive` | yes            | one request from a file or stdin → the response on stdout      |
 | `fleet serve`  | yes            | the forced-command mode: one request on stdin, one audit line   |
 
@@ -178,33 +233,49 @@ Exit codes: `0` success, `1` refused or failed, `2` usage error.
 
 ### `fleet serve`
 
-    restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+    restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <master fingerprint>" ssh-ed25519 <client key>
+
+The path is absolute on purpose: sshd runs a forced command with its own
+`PATH`, which need not hold `/usr/local/bin`.
 
 One process serves one request: stdin → exactly one request (≤ 4096 bytes,
 then EOF, within 10 s); stdout → the response, one line; exit `0` on success,
 `1` with a one-line message on stderr otherwise. The seed is checked before
-stdin is touched, so a misconfigured KMS refuses without a client. No prompts,
-no network, no state: sshd is the authenticator and deleting the line is the
+stdin is touched, so a misconfigured KMS refuses without a client — including
+a seed that is not the pinned one (`--expect-root`, §1). No prompts, no
+network, no state: sshd is the authenticator and deleting the line is the
 revocation.
 
 Exactly one **audit line** is written — never a value:
 
-    bip85kms-fleet-audit v=1 ts=<UTC ISO-8601> key=<fingerprint|-> from=<addr:port|-> event=derive result=<ok|refused> [reason=<kebab>] [source=<kind>] [id=<id|->] [purposes=<csv|->] [public_only=<bool|->]
+    bip85kms-fleet-audit v=1 ts=<UTC ISO-8601> key=<fingerprint|-> from=<addr:port|-> root=<master fingerprint|-> event=derive result=<ok|refused> [reason=<kebab>] [source=<kind>] [id=<id|->] [purposes=<csv|->] [public_only=<bool|->]
 
 * `key` is the `ssh-keygen -l` fingerprint of the key that authenticated,
   computed from the key itself in the file sshd names in `SSH_USER_AUTH`. That
   needs `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
 * `from` is the client address of `SSH_CONNECTION`.
+* `root` is the master fingerprint of the seed that answered (§1). It is `-`
+  exactly when no key source was opened — which is to say nothing was derived.
+  On a pin mismatch it is the fingerprint of the seed that was *found*.
 * Fields that would echo a refused request hold `-` unless the value passes
   its grammar on its own.
 * `reason` appears on refusals only (`empty`, `unknown-scheme`,
-  `too-large`, `stdin-timeout`, `insecure-seed-file`, …).
+  `too-large`, `stdin-timeout`, `insecure-seed-file`, `root-mismatch`,
+  `bad-root`, …).
 
 **Where the audit line goes.** By default to stderr — which sshd forwards to
 the *client*. A deployment that needs a server-side audit trail passes
 `--audit-file PATH`: the line is appended there instead (one `write(2)` per
 line, `O_APPEND`, file created `0600`), and if the file cannot be opened,
-serving is refused — never unaudited.
+serving is refused — never unaudited. A file that already exists is not
+tightened: one that group or other can read is refused too (`chmod 0600`),
+because the trail lists every identifier and purpose requested.
+
+**The audit line comes before the response.** A release is recorded before it
+is attempted, so a crash can never leave one unrecorded. If stdout then
+refuses the response — EPIPE, ENOSPC, an asynchronous stream error — that is
+one line on stderr and exit `1`: never a stack trace, never a second audit
+line. `result=ok` therefore means *derived and released to the channel*.
 
 Threat model: whoever holds the client key can pull **any** identifier's
 secrets. Bind the key with `from=` where possible, keep the KMS host's other

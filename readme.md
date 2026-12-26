@@ -86,6 +86,41 @@ argument. A file that is a symlink, not mode 0400, not owned by the current
 uid, not a regular file or over 4 KiB is refused. `--allow-insecure-seed-file`
 relaxes the checks for tests and always warns.
 
+### Confirming the seed is *the* fleet seed
+
+A BIP-39 checksum proves a mnemonic is *well-formed*, not that it is the
+right one. A wrong-but-valid file — another file, a mistyped word (1 in 16
+for 12 words, 1 in 256 for 24) — derives a whole different key set with **no
+symptom**, and every device would receive passwords nobody can reproduce
+from the paper backup.
+
+So a deployment **pins itself to the fleet's fingerprint** — the BIP-32
+master fingerprint, the first four bytes of HASH160 of the master *public*
+key. It is public information (it identifies a seed and derives nothing),
+so it is safe to record:
+
+```sh
+$ bip85kms fleet root --seed-file /etc/conwrt-fleet/master.seed
+73c5da0a
+```
+
+(That is the published test mnemonic's; yours will differ.)
+
+1. **Record it** when the fleet seed is created — `fleet root` prints it —
+   in the private registry, next to the paper backup.
+2. **Pin it** everywhere the seed is used, with `--expect-root <8 hex>`:
+   on `fleet serve` (in the forced command) and on `fleet derive`. A seed
+   with another fingerprint is refused, exit `1`, *before* the request is
+   read and before anything is derived.
+3. **Check it in a restore drill**:
+   `bip85kms fleet root --seed-file <restored> --expect-root <recorded>` —
+   exit `0` only if the restored seed is the fleet's.
+4. **Read it in the audit trail**: every audit line of `fleet serve` carries
+   `root=<fingerprint>`.
+
+`root=-` in an audit line means no key source was opened at all — so nothing
+was derived.
+
 ### `fleet index` — no seed needed
 
 ```sh
@@ -113,13 +148,16 @@ input are refused — and error messages never echo what was sent. With
 `public_only: true` the response carries public halves only and no `value`
 anywhere.
 
+`--expect-root <8 hex>` pins the seed here too: a seed whose master
+fingerprint differs is refused before the request is read.
+
 ### `fleet serve` — the KMS behind SSH
 
 One process serves one request: stdin → request, stdout → response, exit `0`;
 otherwise exit `1` with a one-line message. No prompts, no network, no state.
 
 ```
-restrict,command="bip85kms fleet serve" ssh-ed25519 <client key>
+restrict,command="/usr/local/bin/bip85kms fleet serve --expect-root <fingerprint>" ssh-ed25519 <client key>
 ```
 
 ```sh
@@ -132,20 +170,37 @@ That `authorized_keys` line is the whole access model: sshd authenticates,
 or X11 forwarding, no pty), and deleting the line revokes the key. A
 client-supplied command is ignored; only the request on stdin reaches the KMS.
 
+**Use the absolute path.** sshd runs a forced command with *its own* `PATH`,
+which need not contain `/usr/local/bin` — where the install step above puts
+the wrapper. A wrong path fails closed (`command not found`, exit 127), but
+that is a confusing way to find out.
+
+**Pin the seed in it.** `--expect-root <fingerprint>` makes a KMS that is
+handed the wrong seed file refuse every request, instead of quietly serving
+a different key set.
+
 One **audit line** is written per request and never contains a value:
 
 ```
-bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35QwgQon8+9xRu61Q2zFRrXoXkWamXWw from=127.0.0.1:33432 event=derive result=ok source=seed-file id=mac:020000000001 purposes=root_pw,wg,nostr public_only=false
+bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35QwgQon8+9xRu61Q2zFRrXoXkWamXWw from=127.0.0.1:33432 root=73c5da0a event=derive result=ok source=seed-file id=mac:020000000001 purposes=root_pw,wg,nostr public_only=false
 ```
 
 * `key=` is the fingerprint of the key that authenticated — the same one
   `ssh-keygen -lf` prints — taken from the file sshd names in `SSH_USER_AUTH`.
   That needs `ExposeAuthInfo yes` in `sshd_config`; without it the field is `-`.
 * `from=` is the client address of `SSH_CONNECTION`.
+* `root=` is the master fingerprint of the seed that answered (above; the
+  example shows the published test mnemonic's). `-` exactly when no key
+  source was opened, i.e. nothing was derived.
 * **sshd forwards a forced command's stderr to the client**, so an audit line
   on stderr is seen by the caller, not kept on the server. For a server-side
   trail, add `--audit-file PATH`: the line is appended there instead (created
-  `0600`), and if the file cannot be opened, serving is refused.
+  `0600`), and if the file cannot be opened — or already exists with a mode
+  that lets group or other read it (`chmod 0600` it) — serving is refused.
+* **The audit line is written before the response is released**, so a
+  release can never go unrecorded. If stdout then refuses the response
+  (the client's pipe closed, a full disk), that is one line on stderr and
+  exit `1` — never a stack trace, never a second audit line.
 
 ### `fleet check` — collision test over identifiers
 
@@ -163,6 +218,28 @@ secrets — and fails closed (exit 1), naming both identifiers, the purpose and
 the first free `#n` suffix for the newer one. It is a consumer-side safety net;
 derivation itself never consults a registry.
 
+**It is also the only defence against a *forced* collision**, so it never
+passes on a check it could not perform:
+
+* The index is unkeyed. Anyone who can get an identifier of their choosing
+  into the registry can pick one that lands on a device's index — the odds
+  above are for accidental collisions only.
+* So `fleet check` also **exits 1** when the registry export is **empty** (an
+  empty or failed export checks nothing) and when no `--wifi-net` was given:
+  then every `wifi:<net>` purpose went unchecked. It names what it could not
+  check and why, and the summary carries `"unchecked": ["wifi"]`.
+
+```sh
+$ bip85kms fleet check --ids registry.jsonl
+bip85kms: error: fleet check cannot pass — NOT checked: wifi:<net> (no --wifi-net was given); …
+$ echo $?
+1
+```
+
+**Gate identity registration on it.** No identifier is added to the registry
+— and no device is provisioned from one — unless `fleet check` **exits `0`**
+over the complete registry with every Wi-Fi network named.
+
 ## Security
 
 * **The mnemonic is the whole secret.** Protect the seed file (mode 0400, a
@@ -175,6 +252,8 @@ derivation itself never consults a registry.
   an error message. Refusals name the rule that was broken, never the request.
 * **Fail closed.** An insecure seed file, an unknown scheme, a malformed
   request, an unwritable audit file: each is a refusal, never a fallback.
+* **The seed is pinned.** A deployment names its fleet seed by the master
+  fingerprint (`--expect-root`) and refuses to derive from any other.
 * **A published test mnemonic is recognised and warned about.** Every vector in
   this repository is derived from one, on purpose: they are public.
 
@@ -211,9 +290,9 @@ What the suites check:
 * **BIP-39: all 24 official vectors** (entropy, mnemonic, passphrased seed,
   master key); **NIP-06: both official vectors**; **RFC 7748 §6.1**.
 * **The Python reference** (`python/bip85_reference.py`: `hashlib` and `hmac`
-  only, curve arithmetic written out) reproduces every one of those sets and
-  every fleet golden. It shares no code with the TypeScript implementation, so
-  agreement is evidence rather than a shared bug.
+  only, curve arithmetic and RIPEMD-160 written out) reproduces every one of
+  those sets and every fleet golden. It shares no code with the TypeScript
+  implementation, so agreement is evidence rather than a shared bug.
 * The CLI is exercised in-process and spawned end to end; the seed-file rules
   and `fleet serve` refusals are covered case by case.
 
@@ -223,7 +302,8 @@ What the suites check:
   are separate work; this repository is the derivation engine and the forced
   command.
 * A key source backed by the Amperstrand signer project. The interface it must
-  implement is two operations ([docs/SCHEME.md](docs/SCHEME.md) §1).
+  implement is two derivation operations and its master fingerprint
+  ([docs/SCHEME.md](docs/SCHEME.md) §1).
 
 ## License
 
