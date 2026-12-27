@@ -67,8 +67,8 @@
  *     mode — every other character device that is not a terminal
  *     (nonTerminalCharacterDevice(): `2>/dev/zero` accepts every write and
  *     records nothing). A pipe, a regular file and a terminal are kept
- *     trails, or lead to someone; what the reader of a pipe does with the
- *     line is not something a process can see.
+ *     trails, or lead to someone; a pipe whose reader discards the line,
+ *     or a terminal nobody reads, cannot be detected by any process.
  *
  * When the audit line cannot be written, NO response is written, the exit
  * code is 1 and one line says so on the stream that still works — it is
