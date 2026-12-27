@@ -244,8 +244,9 @@ bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35Qwg
   descriptor 2 closed at exec — Node re-opens it on `/dev/null`) would throw
   the line away, so `fleet serve` refuses and names `--audit-file`;
   `2>/dev/zero` takes the line and records nothing, and is refused the same
-  way. A pipe, a regular file and a terminal are audit targets.
-  `--audit-file /dev/null` is refused for the same reason.
+  way. A pipe, a regular file and a terminal are audit targets; a pipe whose
+  reader discards the line, or a terminal nobody reads, cannot be detected
+  by any process. `--audit-file /dev/null` is refused for the same reason.
 * If stdout refuses the *response* after its audit line was written, that is
   one line on stderr and exit `1` — the release is on record; a second audit
   line is never written.

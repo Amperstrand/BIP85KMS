@@ -292,8 +292,8 @@ descriptor against `stat` of `/dev/null`: a descriptor has no path. Any other
 character device that is not a terminal is refused in stderr mode by `fstat`
 alone (`S_ISCHR`, and not `isatty`), named by the path `/proc/self/fd/2`
 still knows or by its device numbers. A pipe, a regular file and a terminal
-are audit targets; what the reader of a pipe does with the line is not
-something the process can see.
+are audit targets; a pipe whose reader discards the line, or a terminal
+nobody reads, cannot be detected by any process.
 
 **The audit line is written before the response — and the response depends on
 it.** A release is recorded before it is attempted, and the record must have
