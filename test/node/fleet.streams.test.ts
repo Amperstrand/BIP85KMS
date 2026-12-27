@@ -64,6 +64,11 @@ function tmpPath(name: string): string {
 	dir ||= mkdtempSync(join(tmpdir(), "bip85kms-streams-"));
 	return join(dir, `${++counter}-${name}`);
 }
+/** What a mode-0200 audit file was left holding: serve() could not read it (that is the case), but the test is its owner and can make it readable again. */
+function readWriteOnlyFile(path: string): string {
+	chmodSync(path, 0o600);
+	return readFileSync(path, "utf8");
+}
 afterAll(() => {
 	if (dir) rmSync(dir, { recursive: true, force: true });
 });
@@ -515,18 +520,106 @@ describe("fleet serve, the audit file after a SHORT write: the next line starts 
 		expect(readFileSync(audit, "utf8")).toBe(TRUNCATED);
 	});
 
-	it.skipIf(process.getuid?.() === 0)(
-		"a file this account cannot read back (mode 0200): whether its last line is finished cannot be seen — served as before, and no line end is written blind",
-		async () => {
-			const audit = tmpFile("audit.log", TRUNCATED, 0o200);
-			const { io, out } = makeIo(REQUEST);
-			const writes: string[] = [];
-			const result = await serve(openSeed(quiet, io), { ...io, writeAudit: (fd, chunk) => (writes.push(chunk), writeSync(fd, chunk)) }, { auditFile: audit });
-			expect(result.exitCode).toBe(0);
-			expect(out()).toMatch(RESPONSE_LINE);
-			expect(writes).toEqual([`${result.auditLine}\n`]);
-		},
-	);
+	/**
+	 * A mode-0200 file is a trail this account may append to but not read
+	 * back. Whether its last line is finished cannot be seen then — so the
+	 * line end is written anyway, BLIND: the one write that makes a glued
+	 * line impossible. What it costs is one empty line before a record, and
+	 * only when the file already ended in a line end.
+	 */
+	describe.skipIf(process.getuid?.() === 0)(
+		"a file this account cannot read back (mode 0200): whether its last line is finished cannot be seen, so the line end is written blind — never a line glued to another",
+		() => {
+			/** One served request on the file, with an audit writer that records what it is asked to write. The file is not read: see readWriteOnlyFile. */
+			async function serveRecording(audit: string): Promise<{ result: ServeResult; out: string; err: string; writes: string[] }> {
+				const { io, out, err } = makeIo(REQUEST);
+				const writes: string[] = [];
+				const result = await serve(
+					openSeed(quiet, io),
+					{ ...io, writeAudit: (fd, chunk) => (writes.push(chunk), writeSync(fd, chunk)) },
+					{ auditFile: audit },
+				);
+				return { result, out: out(), err: err(), writes };
+			}
+
+			it("a fragment at its end: the line end is written blind — the fragment is kept, and the record that follows is a line of its own", async () => {
+				const audit = tmpFile("audit.log", TRUNCATED, 0o200);
+				const { result, out, err, writes } = await serveRecording(audit);
+				expect(result.exitCode).toBe(0);
+				expect(out).toMatch(RESPONSE_LINE);
+				expect(err).toBe("");
+				expect(result.auditLine).toMatch(AUDIT_OK);
+				expect(writes).toEqual(["\n", `${result.auditLine}\n`]);
+				// Line by line: the fragment, then this request's record — not the two read as one.
+				expect(readWriteOnlyFile(audit).split("\n")).toEqual([TRUNCATED, result.auditLine, ""]);
+			});
+
+			it("control, an empty file: no line end — that the file is empty is known from the descriptor itself, nothing has to be seen", async () => {
+				const audit = tmpFile("audit.log", "", 0o200);
+				const { result, out, writes } = await serveRecording(audit);
+				expect(result.exitCode).toBe(0);
+				expect(out).toMatch(RESPONSE_LINE);
+				expect(writes).toEqual([`${result.auditLine}\n`]);
+				expect(readWriteOnlyFile(audit)).toBe(`${result.auditLine}\n`);
+			});
+
+			it("a file that ended in a line end: ONE empty line before the record — the price of not being able to look; never a line glued to another", async () => {
+				const audit = tmpFile("audit.log", "previous line\n", 0o200);
+				const { result, out, err, writes } = await serveRecording(audit);
+				expect(result.exitCode).toBe(0);
+				expect(out).toMatch(RESPONSE_LINE);
+				expect(err).toBe("");
+				expect(writes).toEqual(["\n", `${result.auditLine}\n`]);
+				expect(readWriteOnlyFile(audit)).toBe(`previous line\n\n${result.auditLine}\n`);
+			});
+
+			it("served again on the same file: again one empty line before its record — one per run, and each record on a line of its own", async () => {
+				const audit = tmpFile("audit.log", "previous line\n", 0o200);
+				const first = await serveRecording(audit);
+				const second = await serveRecording(audit);
+				expect(first.result.exitCode).toBe(0);
+				expect(second.result.exitCode).toBe(0);
+				expect(readWriteOnlyFile(audit).split("\n")).toEqual(["previous line", "", first.result.auditLine, "", second.result.auditLine, ""]);
+			});
+
+			it("a file this account can neither read nor write (mode 0000): the open is refused — no response, exit 1, the request is never read", async () => {
+				const audit = tmpFile("audit.log", TRUNCATED, 0o000);
+				const { result, out, err, touched } = await serveWithoutRequest(audit, (fd, chunk) => writeSync(fd, chunk));
+				expect(result.exitCode).toBe(1);
+				expect(result.auditLine).toBe("");
+				expect(touched).toBe(false);
+				expect(out()).toBe("");
+				expect(err()).toBe(`bip85kms: error: cannot open audit file ${JSON.stringify(audit)} (EACCES); refusing to serve unaudited\n`);
+				expect(readWriteOnlyFile(audit)).toBe(TRUNCATED);
+			});
+
+			it("the line end is an audit write here too: a read-only descriptor (EBADF) means no response, exit 1, one line on stderr — the request is never read, the file is untouched", async () => {
+				const audit = tmpFile("audit.log", TRUNCATED, 0o200);
+				const readOnly = openSync(tmpFile("other.log", "not the audit file\n"), "r");
+				try {
+					const { result, out, err, touched } = await serveWithoutRequest(audit, (_fd, chunk) => writeSync(readOnly, chunk));
+					expect(result.exitCode).toBe(1);
+					expect(result.auditLine).toBe("");
+					expect(touched).toBe(false);
+					expect(out()).toBe("");
+					expect(err()).toBe(NO_AUDIT_IN_FILE(audit, "EBADF"));
+					expect(readWriteOnlyFile(audit)).toBe(TRUNCATED);
+				} finally {
+					closeSync(readOnly);
+				}
+			});
+
+			it.skipIf(devFull === null)("the same on a full disk (ENOSPC): no response, exit 1, one line on stderr — the request is never read, the file is untouched", async () => {
+				const audit = tmpFile("audit.log", TRUNCATED, 0o200);
+				const { result, out, err, touched } = await serveWithoutRequest(audit, (_fd, chunk) => writeSync(devFull as number, chunk));
+				expect(result.exitCode).toBe(1);
+				expect(result.auditLine).toBe("");
+				expect(touched).toBe(false);
+				expect(out()).toBe("");
+				expect(err()).toBe(NO_AUDIT_IN_FILE(audit, "ENOSPC"));
+				expect(readWriteOnlyFile(audit)).toBe(TRUNCATED);
+			});
+		});
 });
 
 // --- the CLI's own stream handling, in process --------------------------------

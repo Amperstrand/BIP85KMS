@@ -308,8 +308,11 @@ A write that took only part of the line leaves a fragment in the audit file:
 the record of a release that was refused. It is left in place, and the next
 line gets a line of its own — when the file does not end in a line end, one
 is written first, and a failure to write it is a failed audit write (no
-response). A file this account cannot read back (mode `0200`) cannot be
-looked at, and is appended to as before.
+response). Whether it does is looked at through a second, read-only open of
+the path; a file this account cannot read back (mode `0200` — a trail it may
+append to but not read) cannot be looked at, and there the line end is
+written anyway: an empty line before the record where the file already ended
+in one, never a record glued to the fragment before it.
 
 If stdout refuses the *response* after its audit line was written, that is one
 line on stderr and exit `1`: never a stack trace, never a second audit line.

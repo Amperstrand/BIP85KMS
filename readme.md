@@ -234,7 +234,11 @@ bip85kms-fleet-audit v=1 ts=2026-12-25T19:44:14.144Z key=SHA256:mywWGpnxjJC35Qwg
   disk cut short stays in the audit file as it landed — the record of a
   release that was refused —, and the next line gets a line of its own: a
   file that does not end in a line end is given one first, and a failure to
-  write that is a failed audit write too.
+  write that is a failed audit write too. A file the service account cannot
+  read back (`chmod 0200`: a trail it may append to but not read) cannot be
+  looked at, and is given its line end first as well — one empty line before
+  a record when the file already ended in a line end, never two records read
+  as one.
 * **`/dev/null` is not an audit target — nor is any other character device
   that is not a terminal.** stderr redirected there (`2>/dev/null`, or
   descriptor 2 closed at exec — Node re-opens it on `/dev/null`) would throw
