@@ -292,8 +292,8 @@ descriptor against `stat` of `/dev/null`: a descriptor has no path. Any other
 character device that is not a terminal is refused in stderr mode by `fstat`
 alone (`S_ISCHR`, and not `isatty`), named by the path `/proc/self/fd/2`
 still knows or by its device numbers. A pipe, a regular file and a terminal
-are audit targets; what the reader of a pipe does with the line is not
-something the process can see.
+are audit targets; a pipe whose reader discards the line, or a terminal
+nobody reads, cannot be detected by any process.
 
 **The audit line is written before the response — and the response depends on
 it.** A release is recorded before it is attempted, and the record must have
@@ -308,8 +308,11 @@ A write that took only part of the line leaves a fragment in the audit file:
 the record of a release that was refused. It is left in place, and the next
 line gets a line of its own — when the file does not end in a line end, one
 is written first, and a failure to write it is a failed audit write (no
-response). A file this account cannot read back (mode `0200`) cannot be
-looked at, and is appended to as before.
+response). Whether it does is looked at through a second, read-only open of
+the path; a file this account cannot read back (mode `0200` — a trail it may
+append to but not read) cannot be looked at, and there the line end is
+written anyway: an empty line before the record where the file already ended
+in one, never a record glued to the fragment before it.
 
 If stdout refuses the *response* after its audit line was written, that is one
 line on stderr and exit `1`: never a stack trace, never a second audit line.

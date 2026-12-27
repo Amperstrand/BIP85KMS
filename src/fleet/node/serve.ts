@@ -67,8 +67,8 @@
  *     mode — every other character device that is not a terminal
  *     (nonTerminalCharacterDevice(): `2>/dev/zero` accepts every write and
  *     records nothing). A pipe, a regular file and a terminal are kept
- *     trails, or lead to someone; what the reader of a pipe does with the
- *     line is not something a process can see.
+ *     trails, or lead to someone; a pipe whose reader discards the line,
+ *     or a terminal nobody reads, cannot be detected by any process.
  *
  * When the audit line cannot be written, NO response is written, the exit
  * code is 1 and one line says so on the stream that still works — it is
@@ -78,7 +78,10 @@
  * file: the record of a release that was refused. It stays (it is
  * evidence), and the next line gets a line of its own: when the file does
  * not end in a line end, one is written first, an audit write like any
- * other (so a failure here is no response too).
+ * other (so a failure here is no response too). Whether it does cannot
+ * always be seen — a file this account may append to but not read back —
+ * and then the line end is written anyway: an empty line before a record,
+ * never a record glued to the fragment before it.
  *
  * The index and the path are public information (unkeyed), so they may appear
  * in the response; a `value` is written to stdout only, never to the audit
@@ -367,7 +370,7 @@ class AuditFileRefused extends Error {}
  * write(2) took only part of a line: that is how a disk that runs full
  * fails — no errno, just fewer bytes. What did land stays in the file — the
  * record of a release that was refused —, and the next serve gives it its
- * line end (openAuditFile, `unfinishedLine`).
+ * line end (openAuditFile, `needsLineEnd`).
  */
 class ShortWrite extends Error {}
 
@@ -438,25 +441,29 @@ export function nonTerminalCharacterDevice(fd: number): string | null {
 	return `${major}:${minor}`;
 }
 
-/** The audit file, opened for appending — and whether it ends in an unfinished line. */
+/** The audit file, opened for appending — and whether the next line is owed a line end first. */
 interface OpenedAuditFile {
 	readonly fd: number;
 	/**
-	 * True when the file is not empty and does not end in a line end: a SHORT
-	 * write left a fragment. Null when that cannot be seen.
+	 * True when a line end has to be written before the next line, so that
+	 * the line starts at a line of its own: the file does not end in one —
+	 * a SHORT write left a fragment —, or whether it does cannot be seen
+	 * (lastLineIsComplete), and not seeing is not knowing. False for an
+	 * empty file, which the descriptor itself says.
 	 */
-	readonly unfinishedLine: boolean | null;
+	readonly needsLineEnd: boolean;
 }
 
 /**
  * Whether the last line of the audit file is complete — the file is empty,
  * or ends in a line end. Looked at through a second, READ-ONLY open of the
  * path: the append descriptor is write-only. Null when it cannot be seen:
- * the file cannot be read by this account (mode 0200 — the operator's
- * choice, and no reason to refuse a file that takes every line), or the path
- * names another file now than the one that was opened (the trail was rotated
- * in between; the lines of this run go to the file that was opened, as
- * O_APPEND says — not this function's to judge).
+ * the file cannot be read by this account (mode 0200 — a trail the serving
+ * account may append to but not read back), or the path names another file
+ * now than the one that was opened (the trail was rotated in between; the
+ * lines of this run go to the file that was opened, as O_APPEND says).
+ * Either way the caller writes the line end: blind, where it cannot be
+ * looked at (openAuditFile).
  */
 function lastLineIsComplete(path: string, opened: Stats): boolean | null {
 	if (opened.size === 0) return true;
@@ -473,7 +480,7 @@ function lastLineIsComplete(path: string, opened: Stats): boolean | null {
 		const last = Buffer.alloc(1);
 		return readSync(fd, last, 0, 1, stat.size - 1) === 1 ? last[0] === 0x0a : null;
 	} catch {
-		return null; // cannot be seen; the write of the line decides then, as it always did
+		return null; // cannot be seen: the caller gives the next line its line end regardless
 	} finally {
 		closeSync(fd);
 	}
@@ -494,7 +501,11 @@ function lastLineIsComplete(path: string, opened: Stats): boolean | null {
  *
  * What is reported about the file's last line lets serve() give a truncated
  * line its line end before the next one (see there for why the fragment is
- * kept).
+ * kept). A last line that cannot be seen counts as unfinished: the one way
+ * to be sure the next line is not glued to a fragment is to write the line
+ * end, and where the file already ended in one that costs an empty line.
+ * (To refuse such a file instead would end a trail this account may append
+ * to but not read back — a deployment choice of its own.)
  */
 function openAuditFile(path: string): OpenedAuditFile {
 	// O_NONBLOCK is only for the open itself; the write side of a regular file ignores it.
@@ -515,7 +526,7 @@ function openAuditFile(path: string): OpenedAuditFile {
 		}
 		// The look at the last line comes last: a file that is refused is not read.
 		const complete = lastLineIsComplete(path, stat);
-		return { fd, unfinishedLine: complete === null ? null : !complete };
+		return { fd, needsLineEnd: complete !== true };
 	} catch (error) {
 		closeSync(fd);
 		throw error;
@@ -680,8 +691,11 @@ export async function serve(
 		// a reader that walks the file line by line reads the two as one
 		// (`…-auditbip85kms-fleet-audit v=1 …`). So the fragment's missing
 		// line end is written first — an audit write like any other: one that
-		// fails means no response.
-		if (opened.unfinishedLine === true) {
+		// fails means no response. It is written also where the last line
+		// cannot be seen (a file this account may append to but not read
+		// back): then it is the only way to be sure, and what it costs where
+		// the file already ended in a line end is one empty line.
+		if (opened.needsLineEnd) {
 			let failed: Error | null = null;
 			try {
 				if (writeAuditLine(auditFd, "\n") !== 1) failed = new ShortWrite("short write: 0 of 1 bytes");
